@@ -415,6 +415,7 @@ services:
       - "../scripts:/docker/scripts"
       - bifrost:/var/data/bifrost
       - thornode:/root/.thornode
+      - decred-data:/var/data/decred:ro
     command: ["bifrost", "-p"]
 
   # ------------------------------ midgard ------------------------------
@@ -1265,7 +1266,12 @@ services:
   decred:
     profiles:
       - decred
-    image: ${DOCKER_MIRROR:-}decred/dcrd:v2.1.4
+    build:
+      context: ./mocknet/decred
+      dockerfile: Dockerfile
+      args:
+        DOCKER_MIRROR: ${DOCKER_MIRROR:-}
+    image: thornode-decred-mocknet:2.1.7
     restart: unless-stopped
     command:
       - --regnet
@@ -1273,6 +1279,7 @@ services:
       - --rpcuser=${DCR_USER:-thorchain}
       - --rpcpass=${DCR_PASSWORD:-password}
       - --rpclisten=0.0.0.0:19561
+      - --altdnsnames=decred,decred-daemon,localhost
       - --appdata=/var/data/decred
     volumes:
       - decred-data:/var/data/decred
