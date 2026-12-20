@@ -36,6 +36,7 @@ const (
 	ADAChain   = Chain("ADA")
 	TAOChain   = Chain("TAO")
 	DOTChain   = Chain("DOT")
+	DCRChain   = Chain("DCR")
 
 	SigningAlgoSecp256k1 = SigningAlgo("secp256k1")
 	SigningAlgoEd25519   = SigningAlgo("ed25519")
@@ -61,6 +62,7 @@ var AllChains = [...]Chain{
 	POLChain,
 	TAOChain,
 	DOTChain,
+	DCRChain,
 }
 
 type SigningAlgo string
@@ -261,6 +263,8 @@ func (c Chain) GetGasAsset() Asset {
 		return DOTAsset
 	case ADAChain:
 		return ADAAsset
+	case DCRChain:
+		return DCRAsset
 	default:
 		return EmptyAsset
 	}
@@ -281,7 +285,7 @@ func (c Chain) GetGasUnits() (gasRateUnits string, gasRateUnitsPerOne cosmos.Uin
 		return "drop", cosmos.NewUint(1e6)
 	case TRONChain:
 		return "sun", cosmos.NewUint(1e6)
-	case BTCChain, BCHChain, LTCChain, DOGEChain, ZECChain:
+	case BTCChain, BCHChain, LTCChain, DOGEChain, ZECChain, DCRChain:
 		return "satsperbyte", cosmos.NewUint(1e8)
 	case ETHChain, BSCChain, POLChain:
 		return "gwei", cosmos.NewUint(1e9)
@@ -419,6 +423,9 @@ func (c Chain) IsValidAddress(addr Address) bool {
 		}
 		return network != MockNet
 	}
+	if c.Equals(DCRChain) {
+		return dcrAddressPayable(addr.String())
+	}
 	network := CurrentChainNetwork
 	prefix := c.AddressPrefix(network)
 	return strings.HasPrefix(addr.String(), prefix)
@@ -460,6 +467,8 @@ func (c Chain) AddressPrefix(cn ChainNetwork) string {
 			return "addr_test1"
 		case XMRChain:
 			return "4"
+		case DCRChain:
+			return "Rs"
 		}
 	case MainNet, StageNet, ChainNet:
 		switch c {
@@ -481,6 +490,8 @@ func (c Chain) AddressPrefix(cn ChainNetwork) string {
 			return "addr1"
 		case XMRChain:
 			return "4"
+		case DCRChain:
+			return "Ds"
 		}
 	}
 	return ""
@@ -535,6 +546,9 @@ func (c Chain) DustThreshold() cosmos.Uint {
 	case ADAChain:
 		return cosmos.NewUint(10_000_000)
 	case XMRChain:
+		return cosmos.NewUint(10_000)
+	case DCRChain:
+		// 0.0001 DCR (10,000 atoms), safely above Decred's 6,030-atom P2PKH dust relay threshold.
 		return cosmos.NewUint(10_000)
 	default:
 		return cosmos.ZeroUint()
@@ -614,6 +628,8 @@ func (c Chain) DefaultCoinbase() float64 {
 		return 1.5625
 	case XMRChain:
 		return 0.6
+	case DCRChain:
+		return 5.0
 	default:
 		return 0
 	}
@@ -713,6 +729,8 @@ func (c Chain) ApproximateBlockMilliseconds() int64 {
 		return 250
 	case ADAChain:
 		return 20_000
+	case DCRChain:
+		return 300_000
 	default:
 		return 0
 	}
@@ -736,6 +754,8 @@ func (c Chain) InboundNotes() string {
 		return "Transfer the asset to the inbound_address using Balances::transfer_keep_alive or transfer_allow_death. Include the memo as a System.remark call in a batch_all extrinsic. Do not use transfer_all."
 	case XMRChain:
 		return "Transfer the inbound_address the asset with the memo in tx extra. Do not batch unrelated transfers into one transaction."
+	case DCRChain:
+		return "First output should be to inbound_address, second output should be change back to self, third output should be OP_RETURN, limited to 250 bytes. Do not send below the dust threshold. Only standard P2PKH (Ds) and P2SH (Dc) regular-tree transactions are supported."
 	default:
 		return ""
 	}
@@ -747,6 +767,8 @@ func (c Chain) OutboundNotes() string {
 		return "Ensure XRP destination address does not have special flags like lsfRequireDestTag, lsfRequireAuth, lsfDisallowIncomingPayChan, etcetera."
 	case LTCChain:
 		return "Do not use MWEB (ltcmweb1) addresses as the destination; they are not supported."
+	case DCRChain:
+		return "Destination must be a standard Decred P2PKH (Ds) or P2SH (Dc) address. Bare pubkey (Dk), Ed25519 (De), and Schnorr (DS) addresses are not supported."
 	default:
 		return ""
 	}

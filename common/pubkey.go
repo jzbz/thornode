@@ -352,6 +352,15 @@ func (p PubKey) GetAddress(chain Chain) (Address, error) {
 		}
 
 		addressString = addr.String()
+	case DCRChain:
+		pk, err := cosmos.GetPubKeyFromBech32(cosmos.Bech32PubKeyTypeAccPub, p.String())
+		if err != nil {
+			return NoAddress, fmt.Errorf("fail to get pubkey from bech32: %w", err)
+		}
+		addressString, err = deriveDCRAddressFromPubKey(pk.Bytes(), chainNetwork)
+		if err != nil {
+			return NoAddress, fmt.Errorf("fail to derive decred address from pubkey: %w", err)
+		}
 	default:
 		// Only EVM chains remain.
 		if !chain.IsEVM() {

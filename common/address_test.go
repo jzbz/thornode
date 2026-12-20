@@ -325,7 +325,7 @@ func (s *AddressSuite) TestEquivalentAddressesDefersToAddressEquals(c *C) {
 }
 
 func (s *AddressSuite) TestAddress(c *C) {
-	c.Assert(AllChains, HasLen, 19)
+	c.Assert(AllChains, HasLen, 20)
 
 	c.Check(Address("").IsEmpty(), Equals, true)
 	c.Check(NoAddress.Equals(Address("")), Equals, true)

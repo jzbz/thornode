@@ -103,6 +103,10 @@ func NewAddress(address string) (Address, error) {
 		return Address(address), nil
 	}
 
+	if IsValidDCRAddress(address) {
+		return Address(address), nil
+	}
+
 	// Network-specific (with build tags) address checking.
 	return newAddress(address)
 }
@@ -315,6 +319,8 @@ func (addr Address) IsPayable(chain Chain) bool {
 		return err == nil
 	case XMRChain:
 		return xmrAddressPayable(addr.String())
+	case DCRChain:
+		return dcrAddressPayable(addr.String())
 	}
 	return true
 }
@@ -486,6 +492,8 @@ func (addr Address) IsChain(chain Chain) bool {
 		return IsValidSUIAddress(addr.String())
 	case ADAChain:
 		return IsValidADAAddress(addr.String())
+	case DCRChain:
+		return IsValidDCRAddress(addr.String())
 	default:
 		return true // if THORNode don't specifically check a chain yet, assume its ok.
 	}
@@ -494,7 +502,7 @@ func (addr Address) IsChain(chain Chain) bool {
 // Note that this will always return ETHChain for an AVAXChain address,
 // so perhaps only use it when determining a network (e.g. mainnet/testnet).
 func (addr Address) GetChain() Chain {
-	for _, chain := range []Chain{ETHChain, THORChain, BTCChain, LTCChain, BCHChain, DOGEChain, GAIAChain, AVAXChain, XRPChain, TRONChain, SOLChain, XMRChain, ZECChain, SUIChain, TAOChain, DOTChain, ADAChain} {
+	for _, chain := range []Chain{ETHChain, THORChain, BTCChain, LTCChain, BCHChain, DOGEChain, GAIAChain, AVAXChain, XRPChain, TRONChain, SOLChain, XMRChain, ZECChain, SUIChain, TAOChain, DOTChain, ADAChain, DCRChain} {
 		if addr.IsChain(chain) {
 			return chain
 		}
@@ -508,6 +516,9 @@ func (addr Address) IsCurrentNetwork(chain Chain) bool {
 	if chain.Equals(ZECChain) {
 		_, err := zcash.DecodeAddress(addr.String(), ZECNetworkName())
 		return err == nil
+	}
+	if chain.Equals(DCRChain) {
+		return dcrAddressPayable(addr.String())
 	}
 	return CurrentChainNetwork.SoftEquals(addr.GetNetwork(chain))
 }
@@ -661,6 +672,17 @@ func (addr Address) GetNetwork(chain Chain) ChainNetwork {
 		if strings.HasPrefix(addrStr, "addr_test1") {
 			return MockNet
 		}
+	case DCRChain:
+		_, params, ok := decodeDCRAddress(addr.String())
+		if !ok {
+			return currentNetwork
+		}
+		switch params {
+		case dcrMainNetParams:
+			return mainNetPredicate()
+		case dcrRegNetParams, dcrTestNet3Params:
+			return MockNet
+		}
 	}
 	return currentNetwork
 }
@@ -674,9 +696,10 @@ func (addr Address) Equals(addr2 Address) bool {
 }
 
 // AddressEquals compares addresses using the identity rules of their chain.
-// Monero base58 is case-sensitive; legacy chains retain Address.Equals.
+// Monero and Decred base58 encodings are case-sensitive; legacy chains retain
+// Address.Equals.
 func AddressEquals(chain Chain, addr, addr2 Address) bool {
-	if chain.Equals(XMRChain) {
+	if chain.Equals(XMRChain) || chain.Equals(DCRChain) {
 		return addr.String() == addr2.String()
 	}
 	return addr.Equals(addr2)
@@ -726,10 +749,10 @@ func (addr Address) MappedAccAddress() (cosmos.AccAddress, error) {
 		)
 	}
 
-	// Non-bech32 chains (XMR, SOL, XRP, TRON, TAO, DOT): hash the address to a
+	// Non-bech32 chains (XMR, SOL, XRP, TRON, TAO, DOT, DCR): hash the address to a
 	// deterministic 20-byte AccAddress since there is no natural bech32 mapping.
 	chain := addr.GetChain()
-	if chain.Equals(XMRChain) || chain.Equals(SOLChain) || chain.Equals(XRPChain) || chain.Equals(TRONChain) || chain.Equals(TAOChain) || chain.Equals(DOTChain) {
+	if chain.Equals(XMRChain) || chain.Equals(SOLChain) || chain.Equals(XRPChain) || chain.Equals(TRONChain) || chain.Equals(TAOChain) || chain.Equals(DOTChain) || chain.Equals(DCRChain) {
 		hash := sha256.Sum256([]byte(addr.String()))
 		return cosmos.AccAddress(hash[:20]), nil
 	}

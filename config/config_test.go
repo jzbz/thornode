@@ -30,6 +30,23 @@ func (Test) SetUpSuite(c *C) {
 	RetryBackoff = time.Millisecond
 }
 
+func (Test) TestDefaultDCRConfig(c *C) {
+	Init()
+	bf := GetBifrost()
+	dcr := bf.Chains.DCR
+	c.Check(dcr.ChainID, Equals, common.DCRChain)
+	c.Check(dcr.Disabled, Equals, true)
+	c.Check(dcr.DisableTLS, Equals, false)
+	c.Check(dcr.TLSCertPath, Equals, "")
+	c.Check(dcr.MinConfirmations, Equals, uint64(1))
+	c.Check(dcr.SolvencyBlocks, Equals, int64(2))
+	c.Check(dcr.UTXO.EstimatedAverageTxSize, Equals, uint64(1500))
+	c.Check(dcr.UTXO.MinSatsPerVByte, Equals, int64(10))
+	c.Check(dcr.UTXO.MaxSatsPerVByte, Equals, int64(500))
+	c.Check(dcr.UTXO.MinUTXOConfirmations, Equals, int64(2))
+	c.Check(dcr.BlockScanner.MaxReorgRescanBlocks, Equals, int64(144))
+}
+
 func (Test) TestAllChainsReturned(c *C) {
 	b := Bifrost{}
 	c.Assert(len(b.GetChains()), Equals, reflect.TypeOf(b.Chains).NumField())
@@ -404,6 +421,7 @@ func (Test) TestInitBifrost(c *C) {
 	config.Bifrost.Chains.ZEC.BlockScanner.DBPath = filepath.Join(tmpDir, "zec")
 	config.Bifrost.Chains.SUI.BlockScanner.DBPath = filepath.Join(tmpDir, "sui")
 	config.Bifrost.Chains.ADA.BlockScanner.DBPath = filepath.Join(tmpDir, "ada")
+	config.Bifrost.Chains.DCR.BlockScanner.DBPath = filepath.Join(tmpDir, "dcr")
 
 	// Clear bootstrap peers so it uses getSeedAddrs (returns empty in mocknet)
 	config.Bifrost.TSS.BootstrapPeers = nil

@@ -124,6 +124,10 @@ func Init() {
 		"BLOCK_SCANNER_BACKOFF",
 	))
 	assert(viper.BindEnv(
+		"bifrost.chains.dcr.block_scanner.block_height_discover_back_off",
+		"BLOCK_SCANNER_BACKOFF",
+	))
+	assert(viper.BindEnv(
 		"bifrost.signer.block_scanner.block_height_discover_back_off",
 		"THOR_BLOCK_TIME",
 	))
@@ -325,6 +329,12 @@ func Init() {
 	assert(viper.BindEnv("bifrost.chains.LTC.disabled", "LTC_DISABLED"))
 	assert(viper.BindEnv("bifrost.chains.AVAX.disabled", "AVAX_DISABLED"))
 	assert(viper.BindEnv("bifrost.chains.XMR.disabled", "XMR_DISABLED"))
+	assert(viper.BindEnv("bifrost.chains.DCR.rpc_host", "DCR_HOST"))
+	assert(viper.BindEnv("bifrost.chains.DCR.username", "DCR_USER"))
+	assert(viper.BindEnv("bifrost.chains.DCR.password", "DCR_PASSWORD"))
+	assert(viper.BindEnv("bifrost.chains.DCR.tls_cert_path", "DCR_TLS_CERT_PATH"))
+	assert(viper.BindEnv("bifrost.chains.DCR.block_scanner.start_block_height", "DCR_START_BLOCK_HEIGHT"))
+	assert(viper.BindEnv("bifrost.chains.DCR.disabled", "DCR_DISABLED"))
 	assert(viper.BindEnv("bifrost.chains.AVAX.block_scanner.gas_cache_size", "AVAX_GAS_CACHE_SIZE"))
 	assert(viper.BindEnv("thor.cosmos.halt_height", "HARDFORK_BLOCK_HEIGHT"))
 
@@ -739,6 +749,7 @@ type Bifrost struct {
 		ZEC   BifrostChainConfiguration `mapstructure:"zec"`
 		SUI   BifrostChainConfiguration `mapstructure:"sui"`
 		ADA   BifrostChainConfiguration `mapstructure:"ada"`
+		DCR   BifrostChainConfiguration `mapstructure:"dcr"`
 	} `mapstructure:"chains"`
 	TSS             BifrostTSSConfiguration    `mapstructure:"tss"`
 	ObserverLevelDB LevelDBOptions             `mapstructure:"observer_leveldb"`
@@ -787,6 +798,7 @@ func (b Bifrost) GetChains() map[common.Chain]BifrostChainConfiguration {
 		common.ZECChain:   b.Chains.ZEC,
 		common.SUIChain:   b.Chains.SUI,
 		common.ADAChain:   b.Chains.ADA,
+		common.DCRChain:   b.Chains.DCR,
 	}
 }
 
@@ -945,6 +957,7 @@ type BifrostChainConfiguration struct {
 	CosmosChainID       string                           `mapstructure:"cosmos_chain_id"`
 	HTTPostMode         bool                             `mapstructure:"http_post_mode"` // Bitcoin core only supports HTTP POST mode
 	DisableTLS          bool                             `mapstructure:"disable_tls"`    // Bitcoin core does not provide TLS by default
+	TLSCertPath         string                           `mapstructure:"tls_cert_path"`  // Optional PEM certificate path for HTTPS RPC daemons (e.g. dcrd rpc.cert)
 	OptToRetire         bool                             `mapstructure:"opt_to_retire"`  // don't emit support for this chain during keygen process
 	ParallelMempoolScan int                              `mapstructure:"parallel_mempool_scan"`
 	Disabled            bool                             `mapstructure:"disabled"`

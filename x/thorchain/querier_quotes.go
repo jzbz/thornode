@@ -495,8 +495,8 @@ func quoteInboundInfo(ctx cosmos.Context, mgr *Mgrs, amount sdkmath.Uint, chain 
 		confirmations = int64(cosmos.NewUintFromBigInt(gasAssetAmountWei).MulUint64(2).Quo(confValue).Uint64())
 	}
 
-	// max confirmation adjustment for btc and eth
-	if chain.Equals(common.BTCChain) || chain.Equals(common.ETHChain) {
+	// max confirmation adjustment for btc, eth, and dcr
+	if chain.Equals(common.BTCChain) || chain.Equals(common.ETHChain) || chain.Equals(common.DCRChain) {
 		maxConfirmations, err := mgr.Keeper().GetMimirWithRef(ctx, constants.MimirTemplateMaxConfirmations, chain.String())
 		if maxConfirmations < 0 || err != nil {
 			maxConfirmations = 0
@@ -512,6 +512,7 @@ func quoteInboundInfo(ctx cosmos.Context, mgr *Mgrs, amount sdkmath.Uint, chain 
 		common.DOGEChain: 2,
 		common.BASEChain: 12, // NOTE: additional inconsistent lag since we scan the "safe" block
 		common.TRONChain: 3,  // TODO: Discuss, if enough
+		common.DCRChain:  2,  // 1 block + 1 PoS VoteBits approval block
 	}
 	if floor := confFloor[chain]; confirmations < floor {
 		confirmations = floor

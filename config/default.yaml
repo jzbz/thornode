@@ -35,6 +35,7 @@ bifrost:
       - SOL
       - POL
       - ZEC
+      - DCR
   thorchain:
     chain_id: thorchain
     chain_host: localhost:1317
@@ -110,6 +111,7 @@ bifrost:
       wallet_password: ""
       http_post_mode: 1
       disable_tls: 1
+      tls_cert_path: ""
       parallel_mempool_scan: 5
       mempool_tx_id_cache_size: 1_000_000
       scanner_leveldb:
@@ -706,6 +708,36 @@ bifrost:
       mempool_tx_id_cache_size: 0
       scanner_leveldb: *default-leveldb
       solvency_blocks: 3
+
+    dcr:
+      <<: *default-chain
+      disabled: true
+      chain_id: DCR
+      disable_tls: 0
+      tls_cert_path: ""
+      min_confirmations: 1 # extra PoS-approved blocks on top of mandatory 1-block VoteBits approval (2 PoS approvals / 3 raw blocks)
+      solvency_blocks: 2 # every 2 Decred blocks (~10m), matching BTC/BCH
+      block_scanner:
+        <<: *default-block-scanner
+        chain_id: DCR
+        max_reorg_rescan_blocks: 144 # 12h at 5m blocks
+        block_height_discover_back_off: 10s
+        observation_flexibility_blocks: 3
+        gas_price_resolution: 1 # 1 atom/byte
+        scan_mempool: true
+      mempool_tx_id_cache_size: 1_000_000
+      scanner_leveldb: *default-leveldb
+      utxo:
+        <<: *utxo
+        block_cache_count: 288 # 24h at 5m blocks
+        estimated_average_tx_size: 1500
+        default_min_relay_fee_sats: 10
+        default_sats_per_vbyte: 10
+        min_sats_per_vbyte: 10
+        max_sats_per_vbyte: 500
+        min_utxo_confirmations: 2 # never spend unvoted tip UTXOs (conf=1)
+        max_utxos_to_spend: 10
+        max_mempool_ancestors: 0
 
   oracle:
     log_level: info

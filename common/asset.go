@@ -53,6 +53,8 @@ var (
 	TAOAsset = Asset{Chain: TAOChain, Symbol: "TAO", Ticker: "TAO", Synth: false}
 	// DOTAsset DOT
 	DOTAsset = Asset{Chain: DOTChain, Symbol: "DOT", Ticker: "DOT", Synth: false}
+	// DCRAsset DCR
+	DCRAsset = Asset{Chain: DCRChain, Symbol: "DCR", Ticker: "DCR", Synth: false}
 
 	// RuneNative RUNE on thorchain
 	RuneNative = Asset{Chain: THORChain, Symbol: "RUNE", Ticker: "RUNE", Synth: false}
@@ -153,6 +155,7 @@ var assetShortCodes = sync.OnceValue(func() map[string]string {
 	shorts[ZECAsset.ShortCode()] = ZECAsset.String()
 	shorts[TAOAsset.ShortCode()] = TAOAsset.String()
 	shorts[DOTAsset.ShortCode()] = DOTAsset.String()
+	shorts[DCRAsset.ShortCode()] = DCRAsset.String()
 
 	return shorts
 })
@@ -383,6 +386,8 @@ func (a Asset) ShortCode() string {
 		return "do"
 	case "ADA.ADA":
 		return "ad"
+	case "DCR.DCR":
+		return "dc"
 	default:
 		return ""
 	}

@@ -36,6 +36,7 @@ volumes:
   xmr-frost-data-pig: {}
   xmr-frost-data-frog: {}
   xmr-sim-data: {}
+  decred-data: {}
 
 ########################################################################################
 # Services
@@ -286,6 +287,7 @@ services:
       BIFROST_CHAINS_SOL_SOLVENCY_BLOCKS: "10"
       BIFROST_CHAINS_XMR_SOLVENCY_BLOCKS: "10"
       BIFROST_CHAINS_ZEC_SOLVENCY_BLOCKS: "10"
+      BIFROST_CHAINS_DCR_SOLVENCY_BLOCKS: "2"
 
       # mocknet/simulation: keep this low so Cosmos (GAIA/NOBLE) fee reporting
       # initializes quickly without requiring many observed txs; not a mainnet setting
@@ -376,6 +378,13 @@ services:
 
       # disable cardano
       BIFROST_CHAINS_ADA_DISABLED: "true"
+
+      # decred (opt-in via decred profile / BIFROST_CHAINS_DCR_DISABLED=false)
+      BIFROST_CHAINS_DCR_DISABLED: "${BIFROST_CHAINS_DCR_DISABLED:-true}"
+      BIFROST_CHAINS_DCR_RPC_HOST: "${DCR_HOST:-decred:19561}"
+      BIFROST_CHAINS_DCR_USERNAME: "${DCR_USER:-thorchain}"
+      BIFROST_CHAINS_DCR_PASSWORD: "${DCR_PASSWORD:-password}"
+      BIFROST_CHAINS_DCR_TLS_CERT_PATH: "${DCR_TLS_CERT_PATH:-/var/data/decred/rpc.cert}"
 
       # set fixed gas rate for evm chains
       BIFROST_CHAINS_ETH_BLOCK_SCANNER_FIXED_GAS_RATE: 20_000_000_000 # 20 gwei
@@ -1250,3 +1259,23 @@ services:
       - "./mocknet/zcash/entrypoint.sh:/etc/entrypoint.sh"
     ports:
       - 18232:18232
+
+  # ------------------------------ decred ------------------------------
+
+  decred:
+    profiles:
+      - decred
+    image: ${DOCKER_MIRROR:-}decred/dcrd:v2.1.4
+    restart: unless-stopped
+    command:
+      - --regnet
+      - --txindex
+      - --rpcuser=${DCR_USER:-thorchain}
+      - --rpcpass=${DCR_PASSWORD:-password}
+      - --rpclisten=0.0.0.0:19561
+      - --appdata=/var/data/decred
+    volumes:
+      - decred-data:/var/data/decred
+    ports:
+      - 19561:19561
+      - 19565:19565

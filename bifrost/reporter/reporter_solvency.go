@@ -445,7 +445,7 @@ func (r *solvencyReporter) solvencyBlocks() int64 {
 		return 500
 	case common.GAIAChain, common.NOBLEChain, common.TRONChain, common.DOGEChain, common.ZECChain, common.LTCChain, common.XMRChain:
 		return 10
-	case common.BTCChain, common.BCHChain:
+	case common.BTCChain, common.BCHChain, common.DCRChain:
 		return 2
 	default:
 		return 1 // default to 1 if not set, to allow reporting every block
