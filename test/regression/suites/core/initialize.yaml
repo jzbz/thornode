@@ -16,7 +16,7 @@ asserts:
 type: check
 endpoint: http://localhost:1317/thorchain/inbound_addresses
 asserts:
-  - .|length == 15
+  - .|length == 16
   # all addresses should be for the dog mnemonic
   - .[]|select(.chain == "AVAX")|.address == "{{ addr_avax_dog }}"
   - .[]|select(.chain == "BCH")|.address == "{{ addr_bch_dog }}"
@@ -33,9 +33,10 @@ asserts:
   - .[]|select(.chain == "SOL")|.address == "{{ addr_sol_dog }}"
   - .[]|select(.chain == "POL")|.address == "{{ addr_pol_dog }}"
   - .[]|select(.chain == "ZEC")|.address == "{{ addr_zec_dog_tex }}"
+  - .[]|select(.chain == "DCR")|.address == "{{ addr_dcr_dog }}"
   # initialize should only expose the regular vault family until the dedicated
   # XMR monovault keygen has produced an active vault.
-  - '[.[]|select(.pub_key == "{{ pubkey_dog }}")]|length == 14'
+  - '[.[]|select(.pub_key == "{{ pubkey_dog }}")]|length == 15'
   - '[.[]|select(.pub_key == "{{ pubkey_dog_eddsa }}")]|length == 1'
 ---
 type: check

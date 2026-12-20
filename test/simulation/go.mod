@@ -11,6 +11,12 @@ require (
 	github.com/btcsuite/btcd/chaincfg/chainhash v1.1.0
 	github.com/cometbft/cometbft v0.38.27
 	github.com/cosmos/cosmos-sdk v0.53.0
+	github.com/decred/dcrd/chaincfg/v3 v3.3.0
+	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.0
+	github.com/decred/dcrd/dcrutil/v4 v4.0.3
+	github.com/decred/dcrd/rpc/jsonrpc/types/v4 v4.4.0
+	github.com/decred/dcrd/txscript/v4 v4.1.2
+	github.com/decred/dcrd/wire v1.8.0
 	github.com/eager7/dogd v0.0.0-20200427085516-2caf59f59dbb
 	github.com/eager7/dogutil v0.0.0-20200427040807-200e961ba4b5
 	github.com/ethereum/go-ethereum v1.16.8
@@ -242,8 +248,14 @@ require (
 	github.com/dchest/siphash v1.2.2 // indirect
 	github.com/deckarep/golang-set v1.8.0 // indirect
 	github.com/deckarep/golang-set/v2 v2.6.0 // indirect
-	github.com/decred/dcrd/dcrec/edwards/v2 v2.0.3 // indirect
-	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.0 // indirect
+	github.com/decred/base58 v1.0.6 // indirect
+	github.com/decred/dcrd/blockchain/standalone/v2 v2.3.0 // indirect
+	github.com/decred/dcrd/chaincfg/chainhash v1.0.5 // indirect
+	github.com/decred/dcrd/crypto/rand v1.0.1 // indirect
+	github.com/decred/dcrd/dcrec v1.0.1 // indirect
+	github.com/decred/dcrd/dcrec/edwards/v2 v2.0.4 // indirect
+	github.com/decred/dcrd/dcrjson/v4 v4.2.0 // indirect
+	github.com/decred/slog v1.2.0 // indirect
 	github.com/dgraph-io/ristretto v0.1.1 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/dvsekhvalnov/jose2go v1.7.0 // indirect

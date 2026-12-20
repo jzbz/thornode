@@ -21,30 +21,45 @@ var allSimChains = []common.Chain{
 	common.XMRChain,
 	common.POLChain,
 	common.ZECChain,
+	common.DCRChain,
 }
 
-var SimChains = simChainsWithXMR(true)
+var (
+	xmrEnabled = true
+	dcrEnabled = false
+	SimChains  = activeSimChains()
+)
 
 // SetXMRChainEnabled toggles whether generic simulation suites include XMR.
 func SetXMRChainEnabled(enabled bool) {
-	SimChains = simChainsWithXMR(enabled)
+	xmrEnabled = enabled
+	SimChains = activeSimChains()
 }
 
 // XMRChainEnabled reports whether generic simulation suites currently include XMR.
 func XMRChainEnabled() bool {
-	for _, chain := range SimChains {
-		if chain.Equals(common.XMRChain) {
-			return true
-		}
-	}
-	return false
+	return xmrEnabled
 }
 
-// simChainsWithXMR returns the canonical simulation chain set with XMR optionally removed.
-func simChainsWithXMR(enabled bool) []common.Chain {
+// SetDCRChainEnabled toggles whether generic simulation suites include DCR.
+func SetDCRChainEnabled(enabled bool) {
+	dcrEnabled = enabled
+	SimChains = activeSimChains()
+}
+
+// DCRChainEnabled reports whether generic simulation suites currently include DCR.
+func DCRChainEnabled() bool {
+	return dcrEnabled
+}
+
+// activeSimChains returns the canonical simulation chain set filtered by opt-in flags.
+func activeSimChains() []common.Chain {
 	chains := make([]common.Chain, 0, len(allSimChains))
 	for _, chain := range allSimChains {
-		if !enabled && chain.Equals(common.XMRChain) {
+		if !xmrEnabled && chain.Equals(common.XMRChain) {
+			continue
+		}
+		if !dcrEnabled && chain.Equals(common.DCRChain) {
 			continue
 		}
 		chains = append(chains, chain)

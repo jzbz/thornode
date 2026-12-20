@@ -1273,16 +1273,21 @@ services:
         DOCKER_MIRROR: ${DOCKER_MIRROR:-}
     image: thornode-decred-mocknet:2.1.7
     restart: unless-stopped
-    command:
-      - --regnet
-      - --txindex
-      - --rpcuser=${DCR_USER:-thorchain}
-      - --rpcpass=${DCR_PASSWORD:-password}
-      - --rpclisten=0.0.0.0:19561
-      - --altdnsnames=decred,decred-daemon,localhost
-      - --appdata=/var/data/decred
+    environment:
+      DCR_USER: ${DCR_USER:-thorchain}
+      DCR_PASSWORD: ${DCR_PASSWORD:-password}
+      DCR_RPC_PORT: "19561"
+      DCR_VOTER_CTL_PORT: "19562"
+      DCR_MASTER_ADDR: ${DCR_MASTER_ADDR:-RsDv2wa4mz77MyAuDJrzXjqyF5Ht1Fnn65k}
+      BLOCK_TIME: ${DCR_BLOCK_TIME:-${BLOCK_TIME:-2}}
     volumes:
       - decred-data:/var/data/decred
     ports:
       - 19561:19561
+      - 19562:19562
       - 19565:19565
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:19562/status | grep -q '\"ready\":true'"]
+      interval: 2s
+      timeout: 5s
+      retries: 60

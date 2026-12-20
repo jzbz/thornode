@@ -10,7 +10,7 @@ type: check
 endpoint: http://localhost:1317/thorchain/inbound_addresses
 asserts:
   - '[.[]|select(.chain == "DOT")]|length == 0'
-  - .|length == 15
+  - .|length == 16
 ---
 ########################################################################################
 # operator intent alone is not enough - without a network fee there is no proof the
@@ -28,7 +28,7 @@ type: check
 endpoint: http://localhost:1317/thorchain/inbound_addresses
 asserts:
   - '[.[]|select(.chain == "DOT")]|length == 0'
-  - .|length == 15
+  - .|length == 16
 ---
 ########################################################################################
 # a DOT inbound before activation is no-oped, not credited. The vault's DOT address is
@@ -93,7 +93,7 @@ asserts:
   # the fee that gated activation is also what prices the first outbound
   - '[.[]|select(.chain == "DOT")][0].outbound_tx_size == "1000"'
   - '[.[]|select(.chain == "DOT")][0].observed_fee_rate == "10"'
-  - .|length == 16
+  - .|length == 17
 ---
 ########################################################################################
 # the vault itself carries the chain, and its chain set stays sorted so it matches the

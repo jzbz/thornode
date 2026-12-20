@@ -1,0 +1,154 @@
+{{ template "default-state.yaml" }}
+---
+########################################################################################
+# Start with a live Asgard vault that does NOT carry DCR yet (simulating mainnet before
+# EnableDCRChain activation). Pre-activation DCR inbounds must be no-oped, and enabling
+# DCR requires both EnableDCRChain=1 and a consensus MsgNetworkFee readiness proof.
+########################################################################################
+type: state
+genesis:
+  app_state:
+    bank:
+      balances:
+        - address: {{ addr_module_asgard }}
+          coins:
+            - amount: "100000000000"
+              denom: rune
+    thorchain:
+      vaults:
+        - block_height: "0"
+          chains:
+            - THOR
+            - BTC
+            - ETH
+          coins: []
+          inbound_tx_count: "0"
+          membership:
+            - {{ pubkey_dog }}
+          pub_key: {{ pubkey_dog }}
+          pub_key_eddsa: {{ pubkey_dog_eddsa }}
+          status: ActiveVault
+          type: AsgardVault
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/inbound_addresses
+asserts:
+  - '[.[]|select(.chain == "DCR")]|length == 0'
+---
+########################################################################################
+# EnableDCRChain=1 alone must not advertise DCR before a consensus network fee arrives
+########################################################################################
+type: tx-mimir
+key: "EnableDCRChain"
+value: 1
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 2
+---
+type: check
+endpoint: http://localhost:1317/thorchain/inbound_addresses
+asserts:
+  - '[.[]|select(.chain == "DCR")]|length == 0'
+---
+########################################################################################
+# A pre-activation DCR inbound is no-oped with a security event and never credits vault
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: DCR
+      from_address: {{ addr_dcr_fox }}
+      to_address: {{ addr_dcr_dog }}
+      coins:
+        - amount: "50000000"
+          asset: "DCR.DCR"
+          decimals: 8
+      gas:
+        - amount: "15000"
+          asset: "DCR.DCR"
+      memo: "noop"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - '[.txs[].result.events[]|select(.type == "security")]|length == 1'
+  - '.txs[].result.events[]|select(.type == "security")|.id == "{{ observe_txid 1 }}"'
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vault/{{ pubkey_dog }}
+asserts:
+  - '[(.coins // [])[]|select(.asset=="DCR.DCR")]|length == 0'
+  - '[.chains[]|select(. == "DCR")]|length == 0'
+---
+########################################################################################
+# Consensus MsgNetworkFee unlocks DCR on the live vault without requiring a churn
+########################################################################################
+type: tx-network-fee
+signer: {{ addr_thor_dog }}
+block_height: 1
+chain: DCR
+transaction_size: 1500
+transaction_rate: 10
+---
+type: create-blocks
+count: 2
+---
+type: check
+endpoint: http://localhost:1317/thorchain/inbound_addresses
+asserts:
+  - '[.[]|select(.chain == "DCR")]|length == 1'
+  - '[.[]|select(.chain == "DCR")][0].pub_key == "{{ pubkey_dog }}"'
+  - '[.[]|select(.chain == "DCR")][0].address == "{{ addr_dcr_dog }}"'
+  - '[.[]|select(.chain == "DCR")][0].halted == false'
+  - '[.[]|select(.chain == "DCR")][0].dust_threshold == "10000"'
+  - '[.[]|select(.chain == "DCR")][0].outbound_tx_size == "1500"'
+  - '[.[]|select(.chain == "DCR")][0].observed_fee_rate == "10"'
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vaults/asgard
+asserts:
+  - '[.[0].chains[]|select(. == "DCR")]|length == 1'
+  - '.[0].chains == (.[0].chains|sort)'
+---
+########################################################################################
+# Post-activation DCR inbound is credited normally
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 2 }}"
+      chain: DCR
+      from_address: {{ addr_dcr_fox }}
+      to_address: {{ addr_dcr_dog }}
+      coins:
+        - amount: "50000000"
+          asset: "DCR.DCR"
+          decimals: 8
+      gas:
+        - amount: "15000"
+          asset: "DCR.DCR"
+      memo: "noop"
+    block_height: 2
+    finalise_height: 2
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vault/{{ pubkey_dog }}
+asserts:
+  - .coins[]|select(.asset=="DCR.DCR")|.amount|tonumber == 50000000

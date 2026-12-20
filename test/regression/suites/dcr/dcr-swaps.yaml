@@ -1,0 +1,227 @@
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-eth-dcr-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pools
+asserts:
+  - .|length == 3
+  - .[]|select(.asset == "DCR.DCR")|.status == "Available"
+---
+type: check
+endpoint: http://localhost:1317/thorchain/inbound_addresses
+asserts:
+  - .[]|select(.chain == "DCR")|.address == "{{ addr_dcr_dog }}"
+  - .[]|select(.chain == "DCR")|.pub_key == "{{ pubkey_dog }}"
+  - .[]|select(.chain == "DCR")|.dust_threshold == "10000"
+---
+########################################################################################
+# Swap DCR.DCR -> THOR.RUNE
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: DCR
+      from_address: {{ addr_dcr_fox }}
+      to_address: {{ addr_dcr_dog }}
+      coins:
+        - amount: "50000000"
+          asset: "DCR.DCR"
+          decimals: 8
+      gas:
+        - amount: "15000"
+          asset: "DCR.DCR"
+      memo: "=:THOR.RUNE:{{ addr_thor_fox }}"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/balances/{{ addr_thor_fox }}
+asserts:
+  - .balances[]|select(.denom == "rune")|.amount|tonumber > 2500000000000
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/DCR.DCR
+asserts:
+  - .balance_asset|tonumber == 10050000000
+---
+########################################################################################
+# Swap THOR.RUNE -> DCR.DCR using the short code "dc" and observe outbound
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "1000000000"
+    asset: "rune"
+memo: "=:dc:{{ addr_dcr_fox }}"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - '[.[]|select(.in_hash == "{{ native_txid -1 }}" and .chain == "DCR" and .to_address == "{{ addr_dcr_fox }}" and .coin.asset == "DCR.DCR" and (.coin.amount|tonumber > 0) and .max_gas[0].asset == "DCR.DCR")]|length == 1'
+---
+########################################################################################
+# Double swap DCR.DCR -> BTC.BTC
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 3 }}"
+      chain: DCR
+      from_address: {{ addr_dcr_fox }}
+      to_address: {{ addr_dcr_dog }}
+      coins:
+        - amount: "100000000"
+          asset: "DCR.DCR"
+          decimals: 8
+      gas:
+        - amount: "15000"
+          asset: "DCR.DCR"
+      memo: "=:BTC.BTC:{{ addr_btc_fox }}"
+    block_height: 3
+    finalise_height: 3
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - '[.[]|select(.in_hash == "{{ observe_txid 3 }}" and .chain == "BTC" and .to_address == "{{ addr_btc_fox }}")]|length == 1'
+---
+########################################################################################
+# Dust inbound (< 10,000 atoms) is ignored and produces no outbound
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 4 }}"
+      chain: DCR
+      from_address: {{ addr_dcr_fox }}
+      to_address: {{ addr_dcr_dog }}
+      coins:
+        - amount: "9999"
+          asset: "DCR.DCR"
+          decimals: 8
+      gas:
+        - amount: "15000"
+          asset: "DCR.DCR"
+      memo: "=:BTC.BTC:{{ addr_btc_fox }}"
+    block_height: 4
+    finalise_height: 4
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - '[.[]|select(.in_hash == "{{ observe_txid 4 }}")]|length == 0'
+---
+########################################################################################
+# Unsupported Decred address types (P2PK Rk..., Ed25519 Re..., Schnorr RS...) are
+# rejected by IsPayable/NewAddress and refunded to sender
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 5 }}"
+      chain: DCR
+      from_address: {{ addr_dcr_fox }}
+      to_address: {{ addr_dcr_dog }}
+      coins:
+        - amount: "50000000"
+          asset: "DCR.DCR"
+          decimals: 8
+      gas:
+        - amount: "15000"
+          asset: "DCR.DCR"
+      memo: "=:DCR.DCR:Rk41wzTtp8e9WRD9vZmnGrbsEaSFmdsCtP1UQQfKUF388HW4Hn1BP"
+    block_height: 5
+    finalise_height: 5
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 6 }}"
+      chain: DCR
+      from_address: {{ addr_dcr_fox }}
+      to_address: {{ addr_dcr_dog }}
+      coins:
+        - amount: "50000000"
+          asset: "DCR.DCR"
+          decimals: 8
+      gas:
+        - amount: "15000"
+          asset: "DCR.DCR"
+      memo: "=:DCR.DCR:ReXyoqwQvtdmnR5AZE8xmAD1YEx5h9o1PWW"
+    block_height: 6
+    finalise_height: 6
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 7 }}"
+      chain: DCR
+      from_address: {{ addr_dcr_fox }}
+      to_address: {{ addr_dcr_dog }}
+      coins:
+        - amount: "50000000"
+          asset: "DCR.DCR"
+          decimals: 8
+      gas:
+        - amount: "15000"
+          asset: "DCR.DCR"
+      memo: "=:DCR.DCR:RSTqiJgUHbDsVt4yxVYyCcSqwMpMPnBJMUm"
+    block_height: 7
+    finalise_height: 7
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - '[.[]|select(.in_hash == "{{ observe_txid 5 }}" and .to_address == "{{ addr_dcr_fox }}" and (.memo|startswith("REFUND:")))]|length == 1'
+  - '[.[]|select(.in_hash == "{{ observe_txid 6 }}" and .to_address == "{{ addr_dcr_fox }}" and (.memo|startswith("REFUND:")))]|length == 1'
+  - '[.[]|select(.in_hash == "{{ observe_txid 7 }}" and .to_address == "{{ addr_dcr_fox }}" and (.memo|startswith("REFUND:")))]|length == 1'
+---
+########################################################################################
+# Valid P2SH (Rc...) destination is accepted on THOR.RUNE -> DCR.DCR swaps
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "500000000"
+    asset: "rune"
+memo: "=:DCR.DCR:RcdEQX5ee4HPsRTrNxyTApHPVgEgDcyMSEv"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - '[.[]|select(.in_hash == "{{ native_txid -1 }}" and .chain == "DCR" and .to_address == "RcdEQX5ee4HPsRTrNxyTApHPVgEgDcyMSEv")]|length == 1'

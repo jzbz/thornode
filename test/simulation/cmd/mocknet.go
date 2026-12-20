@@ -47,6 +47,7 @@ var chainRPCs = map[common.Chain]string{
 	common.XRPChain:   "http://127.0.0.1:5005",
 	common.SOLChain:   "http://127.0.0.1:8899",
 	common.XMRChain:   envOrDefault("XMR_SIM_HELPER_ENDPOINT", "http://127.0.0.1:8284"),
+	common.DCRChain:   envOrDefault("DCR_HOST", "https://127.0.0.1:19561"),
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -367,6 +368,8 @@ func InitConfig(parallelism int, seed bool, rng *rand.Rand) *OpConfig {
 			chainSeedAmount = sdkmath.NewUint(1_000_000 * common.One)
 		case common.XMRChain:
 			chainSeedAmount = sdkmath.NewUint(1000 * common.One)
+		case common.DCRChain:
+			chainSeedAmount = sdkmath.NewUint(100 * common.One)
 		default:
 			continue // all other chains currently unsupported
 		}

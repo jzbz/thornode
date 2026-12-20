@@ -29,6 +29,7 @@ import (
 	"gitlab.com/thorchain/thornode/v3/test/simulation/pkg/cli"
 	pkgcosmos "gitlab.com/thorchain/thornode/v3/test/simulation/pkg/cosmos"
 	"gitlab.com/thorchain/thornode/v3/test/simulation/pkg/dag"
+	"gitlab.com/thorchain/thornode/v3/test/simulation/pkg/decred"
 	"gitlab.com/thorchain/thornode/v3/test/simulation/pkg/evm"
 	"gitlab.com/thorchain/thornode/v3/test/simulation/pkg/monero"
 	"gitlab.com/thorchain/thornode/v3/test/simulation/pkg/solana"
@@ -51,6 +52,7 @@ const (
 	tronRPCReadinessTimeout   = 4 * time.Minute
 	solanaRPCReadinessTimeout = 4 * time.Minute
 	zecRPCReadinessTimeout    = 8 * time.Minute
+	dcrRPCReadinessTimeout    = 4 * time.Minute
 	xmrSimulationWaitTimeout  = 30 * time.Second
 	// Required coverage must allow the initial FROST ceremony to finish.
 	xmrRequiredSimulationWaitTimeout = 8 * time.Minute
@@ -92,6 +94,7 @@ func simulationStages() []simulationStage {
 		{name: "bootstrap", defaultOn: true, constructor: suites.Bootstrap},
 		{name: "utxo-mempool", defaultOn: false, constructor: suites.UtxoMempool},
 		{name: "xmr-coverage", defaultOn: true, constructor: suites.XMRCoverage},
+		{name: "dcr-coverage", defaultOn: true, constructor: suites.DCRCoverage},
 		{name: "arb", defaultOn: true, constructor: core.NewArbActor},
 		{name: "swaps", defaultOn: true, constructor: suites.Swaps},
 		{name: "memoless-swaps", defaultOn: true, constructor: suites.MemolessSwaps},
@@ -311,6 +314,16 @@ func main() {
 	}
 	if err := waitForZecRPCReadiness(chainRPCs[common.ZECChain]); err != nil {
 		log.Fatal().Err(err).Msg("failed waiting for zec rpc readiness")
+	}
+
+	// DCR is opt-in via mocknet profile "decred" (SIM_DCR=true or DCR_REQUIRED=1).
+	if strings.EqualFold(os.Getenv("SIM_DCR"), "true") || os.Getenv("DCR_REQUIRED") == "1" {
+		if err := waitForDCRVoterReadiness(envOrDefault("DCR_VOTER_CTL_ENDPOINT", "http://127.0.0.1:19562")); err != nil {
+			log.Fatal().Err(err).Msg("failed waiting for decred regnet voter readiness")
+		}
+		liteClientConstructors[common.DCRChain] = decred.NewConstructor(chainRPCs[common.DCRChain])
+		acommon.SetDCRChainEnabled(true)
+		log.Info().Str("rpc", chainRPCs[common.DCRChain]).Msg("DCR simulation profile enabled")
 	}
 
 	for _, chain := range []common.Chain{
@@ -620,6 +633,31 @@ func getSolanaSlot(endpoint string) (uint64, error) {
 	return response.Result, nil
 }
 
+func waitForDCRVoterReadiness(ctlEndpoint string) error {
+	deadline := time.Now().Add(dcrRPCReadinessTimeout)
+	statusURL := strings.TrimRight(ctlEndpoint, "/") + "/status"
+	for time.Now().Before(deadline) {
+		res, err := zecReadinessHTTPClient.Get(statusURL)
+		if err == nil && res.StatusCode == http.StatusOK {
+			var status struct {
+				Ready  bool   `json:"ready"`
+				Height uint32 `json:"height"`
+			}
+			decodeErr := json.NewDecoder(res.Body).Decode(&status)
+			res.Body.Close()
+			if decodeErr == nil && status.Ready && status.Height > 0 {
+				log.Info().Uint32("height", status.Height).Msg("decred regnet voter ready")
+				return nil
+			}
+		} else if res != nil {
+			res.Body.Close()
+		}
+		log.Info().Str("url", statusURL).Msg("waiting for decred regnet voter to be ready")
+		time.Sleep(time.Second)
+	}
+	return fmt.Errorf("decred regnet voter readiness timed out after %s (%s)", dcrRPCReadinessTimeout, statusURL)
+}
+
 func waitForZecRPCReadiness(endpoint string) error {
 	return waitForZecRPCReadinessWithClock(endpoint, getZecBlockCount, time.Now, time.Sleep, zecRPCReadinessTimeout)
 }
@@ -682,4 +720,29 @@ func getZecBlockCount(endpoint string) (int64, error) {
 	}
 
 	return response.Result, nil
+}
+
+func waitForDCRVoterReadiness(ctlEndpoint string) error {
+	deadline := time.Now().Add(dcrRPCReadinessTimeout)
+	statusURL := strings.TrimRight(ctlEndpoint, "/") + "/status"
+	for time.Now().Before(deadline) {
+		res, err := zecReadinessHTTPClient.Get(statusURL)
+		if err == nil && res.StatusCode == http.StatusOK {
+			var status struct {
+				Ready  bool   `json:"ready"`
+				Height uint32 `json:"height"`
+			}
+			decodeErr := json.NewDecoder(res.Body).Decode(&status)
+			res.Body.Close()
+			if decodeErr == nil && status.Ready && status.Height > 0 {
+				log.Info().Uint32("height", status.Height).Msg("decred regnet voter ready")
+				return nil
+			}
+		} else if res != nil {
+			res.Body.Close()
+		}
+		log.Info().Str("url", statusURL).Msg("waiting for decred regnet voter to be ready")
+		time.Sleep(time.Second)
+	}
+	return fmt.Errorf("decred regnet voter readiness timed out after %s (%s)", dcrRPCReadinessTimeout, statusURL)
 }

@@ -1,0 +1,95 @@
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-eth-dcr-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+########################################################################################
+# Quote endpoint enforces Decred's PoS confirmation floor (>= 2) and supports >80B memos
+########################################################################################
+type: check
+endpoint: http://localhost:1317/thorchain/quote/swap
+params:
+  from_asset: DCR.DCR
+  to_asset: ETH.ETH
+  amount: 50000000
+  destination: {{ addr_eth_fox }}
+  refund_address: {{ addr_dcr_fox }}
+  streaming_interval: 1
+  streaming_quantity: 2
+asserts:
+  - .inbound_address == "{{ addr_dcr_dog }}"
+  - .inbound_confirmation_blocks|tonumber >= 2
+  - .expected_amount_out|tonumber > 0
+  - .memo|startswith("=:")
+  - (.memo|length) <= 250
+---
+########################################################################################
+# Dual LP add on DCR.DCR (RUNE side pending -> DCR asset side completes)
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "10000000000"
+    asset: "rune"
+memo: "+:DCR.DCR:{{ addr_dcr_fox }}"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/DCR.DCR/liquidity_provider/{{ addr_thor_fox }}
+asserts:
+  - .asset == "DCR.DCR"
+  - .asset_address == "{{ addr_dcr_fox }}"
+  - .pending_rune == "10000000000"
+  - .units == "0"
+---
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: DCR
+      from_address: {{ addr_dcr_fox }}
+      to_address: {{ addr_dcr_dog }}
+      coins:
+        - amount: "1000000000"
+          asset: "DCR.DCR"
+          decimals: 8
+      gas:
+        - amount: "15000"
+          asset: "DCR.DCR"
+      memo: "+:DCR.DCR:{{ addr_thor_fox }}"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/DCR.DCR/liquidity_provider/{{ addr_thor_fox }}
+asserts:
+  - .pending_rune == "0"
+  - .pending_asset == "0"
+  - .units|tonumber > 0
+---
+########################################################################################
+# Dual LP withdraw on DCR.DCR emits DCR outbound to addr_dcr_fox
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "1"
+    asset: "rune"
+memo: "-:DCR.DCR:5000"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - '[.[]|select(.in_hash == "{{ native_txid -1 }}" and .chain == "DCR" and .to_address == "{{ addr_dcr_fox }}")]|length == 1'
