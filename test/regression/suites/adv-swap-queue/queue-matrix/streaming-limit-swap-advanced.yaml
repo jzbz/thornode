@@ -1,0 +1,147 @@
+########################################################################################
+# EnableAdvSwapQueue matrix: limit swaps with streaming parameters through the ADVANCED
+# queue. Pair: streaming-limit-swap-legacy.yaml sends the same txs with the queue off.
+#
+# MRs !4277 and !4286 (chain halts, October 2025): the handler stopped creating
+# StreamingSwap records for limit swaps, but with EnableAdvSwapQueue off the legacy
+# queue still updated one, persisting a hollow record with Interval=0; the next
+# block's modulo by that interval panicked every node. Every suite ran limit swaps
+# with the advanced queue on. The same memo means different things to the two queues:
+# the legacy queue reads target/interval/quantity and runs a limit swap once as a
+# price-limited swap; the advanced queue reads target/ttl/quantity and rests it.
+########################################################################################
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-eth-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-mimir
+key: EnableAdvSwapQueue
+value: 1
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+# tx 1 fills (target 1, no streaming quantity, interval or ttl 10); tx 2 cannot fill and carries
+# streaming parameters (interval or ttl 1, quantity 3)
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "5000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "=<:ETH.ETH:{{ addr_eth_fox }}:1/10/0"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+  - tx:
+      id: "{{ observe_txid 2 }}"
+      chain: BTC
+      from_address: {{ addr_btc_pig }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "5000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "=<:ETH.ETH:{{ addr_eth_pig }}:99000000000/1/3"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+# the advanced queue rests the unfilled limit swap until its ttl expires
+type: check
+endpoint: http://localhost:1317/thorchain/queue/swap
+asserts:
+  - '[.[]|select(.tx.id == "{{ observe_txid 2 }}")]|length == 1'
+---
+type: create-blocks
+count: 5
+---
+type: check
+endpoint: http://localhost:1317/thorchain/swaps/streaming
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 2
+  - '[.[]|select(.in_hash == "{{ observe_txid 1 }}")][0].coin.asset == "ETH.ETH"'
+  - '[.[]|select(.in_hash == "{{ observe_txid 1 }}")][0].to_address == "{{ addr_eth_fox }}"'
+  - '[.[]|select(.in_hash == "{{ observe_txid 1 }}")][0].coin.amount == "${OUT_ETH=40861781}"'
+  - '[.[]|select(.in_hash == "{{ observe_txid 2 }}")][0].coin.asset == "BTC.BTC"'
+  - '[.[]|select(.in_hash == "{{ observe_txid 2 }}")][0].to_address == "{{ addr_btc_pig }}"'
+  - '[.[]|select(.in_hash == "{{ observe_txid 2 }}")][0].original_memo|startswith("REFUND:")'
+  - '[.[]|select(.in_hash == "{{ observe_txid 2 }}")][0].coin.amount == "${OUT_BTC=4993000}"'
+---
+type: tx-observed-out
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 101 }}"
+      chain: ETH
+      from_address: {{ addr_eth_dog }}
+      to_address: {{ addr_eth_fox }}
+      coins:
+        - amount: "${OUT_ETH}"
+          asset: "ETH.ETH"
+          decimals: 8
+      gas:
+        - amount: "960000"
+          asset: "ETH.ETH"
+      memo: "OUT:{{ observe_txid 1 }}"
+    block_height: 2
+    finalise_height: 2
+    observed_pub_key: {{ pubkey_dog }}
+  - tx:
+      id: "{{ observe_txid 102 }}"
+      chain: BTC
+      from_address: {{ addr_btc_dog }}
+      to_address: {{ addr_btc_pig }}
+      coins:
+        - amount: "${OUT_BTC}"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "REFUND:{{ observe_txid 2 }}"
+    block_height: 2
+    finalise_height: 2
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/invariant/asgard
+asserts:
+  - .broken == false
+---
+type: check
+endpoint: http://localhost:1317/thorchain/invariant/streaming_swaps
+asserts:
+  - .broken == false

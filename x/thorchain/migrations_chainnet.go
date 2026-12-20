@@ -1,0 +1,121 @@
+//go:build chainnet
+// +build chainnet
+
+package thorchain
+
+import (
+	sdk "github.com/cosmos/cosmos-sdk/types"
+)
+
+// Migrator is a struct for handling in-place store migrations.
+type Migrator struct {
+	mgr *Mgrs
+}
+
+// NewMigrator returns a new Migrator.
+func NewMigrator(mgr *Mgrs) Migrator {
+	return Migrator{mgr: mgr}
+}
+
+// Migrate1to2 migrates from version 1 to 2.
+func (m Migrator) Migrate1to2(ctx sdk.Context) error {
+	return nil
+}
+
+// Migrate2to3 migrates from version 2 to 3.
+func (m Migrator) Migrate2to3(ctx sdk.Context) error {
+	return nil
+}
+
+// Migrate3to4 migrates from version 3 to 4.
+func (m Migrator) Migrate3to4(ctx sdk.Context) error {
+	return nil
+}
+
+// Migrate4to5 migrates from version 4 to 5.
+func (m Migrator) Migrate4to5(ctx sdk.Context) error {
+	return nil
+}
+
+// Migrate5to6 migrates from version 5 to 6.
+func (m Migrator) Migrate5to6(ctx sdk.Context) error {
+	return nil
+}
+
+// Migrate6to7 migrates from version 6 to 7.
+func (m Migrator) Migrate6to7(ctx sdk.Context) error {
+	return nil
+}
+
+// Migrate8to9 migrates from version 8 to 9.
+func (m Migrator) Migrate8to9(ctx sdk.Context) error {
+	return nil
+}
+
+// Migrate9to10 migrates from version 9 to 10.
+func (m Migrator) Migrate9to10(ctx sdk.Context) error {
+	return nil
+}
+
+// Migrate10to11 migrates from version 10 to 11.
+func (m Migrator) Migrate10to11(ctx sdk.Context) error {
+	return nil
+}
+
+// Migrate11to12 migrates from version 11 to 12.
+func (m Migrator) Migrate11to12(ctx sdk.Context) error {
+	return nil
+}
+
+// Migrate12to13 migrates from version 12 to 13.
+func (m Migrator) Migrate12to13(ctx sdk.Context) error {
+	return nil
+}
+
+// Migrate13to14 migrates from version 13 to 14.
+func (m Migrator) Migrate13to14(ctx sdk.Context) error {
+	if err := m.mgr.LoadManagerIfNecessary(ctx); err != nil {
+		return err
+	}
+
+	// ADR-023: Burn ~87% of Reserve and reduce MaxRuneSupply to 360M.
+	return m.BurnReserveAndReduceMaxSupply(ctx)
+}
+
+// Migrate14to15 migrates from version 14 to 15.
+// No-op on chainnet — the DOGE slash recovery only applies to mainnet state.
+func (m Migrator) Migrate14to15(_ sdk.Context) error {
+	return nil
+}
+
+// Migrate15to16 migrates from version 15 to 16.
+// No-op on chainnet — the ADR-028 exploit conciliation only applies to mainnet state.
+func (m Migrator) Migrate15to16(_ sdk.Context) error {
+	return nil
+}
+
+// Migrate16to17 migrates from version 16 to 17.
+// No-op on chainnet - the dangling settlement requeue only applies to mainnet state.
+func (m Migrator) Migrate16to17(_ sdk.Context) error {
+	return nil
+}
+
+func (m Migrator) Migrate17to18(_ sdk.Context) error {
+	return nil
+}
+
+// Migrate19to20 (on mainnet) reverses the rzxslmgc bond slash + refunds bond
+// providers, donates the Secured-Ops LP positions + repays NDT, restores ETH.THOR
+// depth, retires the low-synth-% pools' residual synths, and refunds the
+// erroneous h28181638 ZEC slash. No-op off mainnet:
+// the spec is mainnet state.
+func (m Migrator) migrate19to20Mainnet(_ sdk.Context) error {
+	return nil
+}
+
+// migrate20to21Mainnet (on mainnet) reimburses tcso from the Reserve for the
+// GAIA vault top-up and the TRON and LTC manual refunds. No-op off mainnet: the
+// reimbursement is mainnet state.
+func (m Migrator) migrate20to21Mainnet(_ sdk.Context) error {
+	return nil
+}

@@ -1,0 +1,96 @@
+{{ template "default-state.yaml" }}
+---
+{{ template "eth-usdc-token-gas-reserve-state.yaml" }}
+---
+type: state
+genesis:
+  app_state:
+    thorchain:
+      mimirs:
+        - key: VaultTokenGasReserve
+          value: "500"
+        - key: SigningTransactionPeriod
+          value: "3"
+        - key: MaxOutboundAttempts
+          value: "2"
+        - key: EnableMemolessOutbound
+          value: "1"
+---
+type: create-blocks
+count: 1
+---
+########################################################################################
+# As token-gas-reserve-partial-recovery.yaml, but with memoless outbounds: both legs
+# go out with an empty memo. Before quorum a broadcast memoless leg leaves no
+# observed link and no recorded payment, so thornode cannot tell a broadcast cat
+# leg from an unsigned one. Once the dog leg has landed, the cat leg must not go
+# to recovery at MaxOutboundAttempts (its payment could still land and be paid
+# twice); it stays queued.
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_cat }}
+coins:
+  - amount: "0"
+    asset: "rune"
+memo: "-:ETH.ETH:6000"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 2
+  - .[0].vault_pub_key == "{{ pubkey_dog }}"
+  - .[0].coin.amount|tonumber == ${DOG_OUT=1018400000}
+  - .[1].vault_pub_key == "{{ pubkey_cat }}"
+  - .[1].coin.amount|tonumber == ${CAT_OUT=180320000}
+---
+type: tx-observed-out
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: ETH
+      from_address: {{ addr_eth_dog }}
+      to_address: {{ addr_eth_fox }}
+      coins:
+        - amount: "${DOG_OUT}"
+          asset: "ETH.ETH"
+          decimals: 8
+      gas:
+        - amount: "960000"
+          asset: "ETH.ETH"
+      memo: ""
+    block_height: 2
+    finalise_height: 2
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 1
+  - .[0].vault_pub_key == "{{ pubkey_cat }}"
+  - .[0].coin.amount|tonumber == ${CAT_OUT}
+---
+type: create-blocks
+count: 12
+---
+########################################################################################
+# At height 8 the cat leg reaches MaxOutboundAttempts but is held: no recovery, and
+# the withdraw's outbound stays incomplete. (The outbound queue view no longer
+# lists an item past its signing window, so check the stages instead.)
+########################################################################################
+type: check
+endpoint: http://localhost:1317/thorchain/block?height=8
+asserts:
+  - '[.end_block_events[]|select(.type == "failed_outbound_recovery")]|length == 0'
+---
+type: check
+endpoint: http://localhost:1317/thorchain/tx/stages/{{ native_txid -2 }}
+asserts:
+  - .inbound_finalised.completed == true
+  - .outbound_signed.completed == false

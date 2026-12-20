@@ -1,0 +1,97 @@
+{{ template "default-state.yaml" }}
+---
+{{ template "eth-usdc-token-gas-reserve-state.yaml" }}
+---
+type: state
+genesis:
+  app_state:
+    thorchain:
+      mimirs:
+        - key: VaultTokenGasReserve
+          value: "500"
+        - key: SigningTransactionPeriod
+          value: "3"
+        - key: MaxOutboundAttempts
+          value: "2"
+        - key: EnableMemolessOutbound
+          value: "0"
+---
+type: create-blocks
+count: 1
+---
+########################################################################################
+# VaultTokenGasReserve=500 splits the 12 ETH withdraw across the dog and cat vaults
+# (see token-gas-reserve.yaml). Only the dog leg lands; the cat leg is never signed.
+# Once the cat leg exhausts MaxOutboundAttempts it must go to recovery exactly
+# once, although the inbound already records the dog leg's payment, and the
+# settled dog leg must never be scheduled again. Memoless outbounds are off, so
+# both legs carry their OUT memo on chain, as the observation below does
+# (token-gas-reserve-memoless-partial-hold.yaml covers memoless legs).
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_cat }}
+coins:
+  - amount: "0"
+    asset: "rune"
+memo: "-:ETH.ETH:6000"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 2
+  - .[0].vault_pub_key == "{{ pubkey_dog }}"
+  - .[0].coin.amount|tonumber == ${DOG_OUT=1018400000}
+  - .[1].vault_pub_key == "{{ pubkey_cat }}"
+  - .[1].coin.amount|tonumber == ${CAT_OUT=180320000}
+---
+type: tx-observed-out
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: ETH
+      from_address: {{ addr_eth_dog }}
+      to_address: {{ addr_eth_fox }}
+      coins:
+        - amount: "${DOG_OUT}"
+          asset: "ETH.ETH"
+          decimals: 8
+      gas:
+        - amount: "960000"
+          asset: "ETH.ETH"
+      memo: "OUT:{{ native_txid -1 }}"
+    block_height: 2
+    finalise_height: 2
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 1
+  - .[0].vault_pub_key == "{{ pubkey_cat }}"
+  - .[0].coin.amount|tonumber == ${CAT_OUT}
+---
+type: create-blocks
+count: 12
+---
+########################################################################################
+# At height 8 the cat leg reaches MaxOutboundAttempts and goes to treasury
+# recovery, for exactly its own amount; nothing is scheduled again.
+########################################################################################
+type: check
+endpoint: http://localhost:1317/thorchain/block?height=8
+asserts:
+  - '[.end_block_events[]|select(.type == "failed_outbound_recovery")]|length == 1'
+  - .end_block_events[]|select(.type == "failed_outbound_recovery")|.recovery_type == "treasury"
+  - .end_block_events[]|select(.type == "failed_outbound_recovery")|.coin == "${CAT_OUT} ETH.ETH"
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0

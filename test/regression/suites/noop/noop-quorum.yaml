@@ -1,0 +1,148 @@
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+########################################################################################
+# noop.yaml through the production entry path.
+#
+# noop.yaml uses tx-observed-in: a node-signed MsgObservedTxIn, so the MsgNoOp built
+# from the memo carries the node as signer. In production bifrost attestations reach
+# the chain through Enshrined Bifrost, which injects MsgObservedTxQuorum signed by
+# the ebifrost module account, and the MsgNoOp carries that module signer. MR !4631:
+# a fix that required an active-node signer on MsgNoOp passed every test (they all
+# used a node signer) and rejected every real noop:novault on mainnet. This suite
+# sends the same observations through tx-observed-quorum-in.
+########################################################################################
+type: check
+endpoint: http://localhost:1317/thorchain/vault/{{ pubkey_dog }}
+asserts:
+  - .coins[]|select(.asset=="BTC.BTC")|.amount|tonumber == 100000000
+---
+type: tx-mimir
+key: "AllowNoVault-BTC"
+value: 1
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+########################################################################################
+# Authorized noop:novault via the quorum path: the observation credit is debited
+# back, so the vault balance is unchanged.
+########################################################################################
+type: tx-observed-quorum-in
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "5000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "noop:novault"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/tx/{{ observe_txid 1 }}
+asserts:
+  - .observed_tx.tx.memo == "noop:novault"
+  - .observed_tx.signers|length == 1
+  - .consensus_height > 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vault/{{ pubkey_dog }}
+asserts:
+  - .coins[]|select(.asset=="BTC.BTC")|.amount|tonumber == 100000000
+---
+########################################################################################
+# Close the gate: an unauthorized noop:novault leaves the credit in place.
+########################################################################################
+type: tx-mimir
+key: "AllowNoVault-BTC"
+value: 0
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-observed-quorum-in
+txs:
+  - tx:
+      id: "{{ observe_txid 2 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "7000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "noop:novault"
+    block_height: 2
+    finalise_height: 2
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vault/{{ pubkey_dog }}
+asserts:
+  - .coins[]|select(.asset=="BTC.BTC")|.amount|tonumber == 107000000
+---
+########################################################################################
+# A plain noop via the quorum path only credits the vault.
+########################################################################################
+type: tx-observed-quorum-in
+txs:
+  - tx:
+      id: "{{ observe_txid 3 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "3000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "noop"
+    block_height: 3
+    finalise_height: 3
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vault/{{ pubkey_dog }}
+asserts:
+  - .coins[]|select(.asset=="BTC.BTC")|.amount|tonumber == 110000000
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/btc.btc
+asserts:
+  - .balance_asset|tonumber == 100000000
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+type: fail-export-invariants

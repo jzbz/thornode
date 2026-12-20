@@ -1,0 +1,289 @@
+{{ template "default-state.yaml" }}
+# Prove scheduled callbacks are EXEMPT from the scheduler's EndBlock Wasm per-block gas cap.
+#
+# The callback payload is the KNOWN-VALID "recursive scheduling" message from
+# scheduler/bindings.yaml: when it fires, bindings.wasm forwards the inner
+# MsgScheduleExecuteContract, which schedules {"do":"something"} one block later
+# and emits an observable `schedule_add` end-block event. (The previous revision
+# scheduled {"do":"something"} directly, which bindings.yaml documents as the
+# INVALID case: it fails before committing any event regardless of gas, so the
+# cap was never exercised.)
+#
+# Part A runs the callback with the caps set high: it executes and its
+# schedule_add end-block event is present. Part B runs the same valid callback
+# with WasmMaxGasPerBlock set low: scheduled callbacks are EXEMPT from the
+# aggregate per-block cap (they are already bounded to MaxMsgsPerHeight callbacks
+# per height, each at MaxScheduleExecGas), so the callback still runs and still
+# emits its schedule_add — only the per-transaction WasmMaxGasPerTx applies to a
+# callback, and it stays high here. Part C lowers WasmMaxGasPerTx so one of two
+# callbacks at the same height runs out of gas inside EndBlock: its writes and
+# events are discarded, the later callback still runs, and blocks keep coming.
+---
+type: create-blocks
+count: 1 # height 1
+---
+type: tx-mimir
+key: WasmPermissionless
+value: 1
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1 # height 2
+---
+type: tx-store-code
+sender: {{ addr_thor_dog }}
+wasm_file: "bindings.wasm"
+gas: 2000000
+---
+type: create-blocks
+count: 1 # height 3
+---
+type: tx-instantiate-contract
+code_id: 1
+msg: {}
+label: "gas-limited-scheduler"
+sender: {{ addr_thor_dog }}
+gas: 100000
+---
+type: create-blocks
+count: 1 # height 4
+---
+########################################################################################
+# Part A: succeeds uncapped. Raise both caps well above the callback cost.
+########################################################################################
+type: tx-mimir
+key: WasmMaxGasPerTx
+value: 1000000000
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1 # height 5
+---
+type: tx-mimir
+key: WasmMaxGasPerBlock
+value: 1000000000
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1 # height 6
+---
+# Executed at height 7, after=1 schedules the valid recursive callback for height 8.
+type: tx-execute-contract
+contract: "tthor14hj2tavq8fpesdwxxcu44rty3hh90vhujrvcmstl4zr3txmfvw9sw58u9f"
+msg:
+  {
+    "any":
+      {
+        "type_url": "/thorchain.scheduler.v1.MsgScheduleExecuteContract",
+        "value": "CkB0dGhvcjE0aGoydGF2cThmcGVzZHd4eGN1NDRydHkzaGg5MHZodWpydmNtc3RsNHpyM3R4bWZ2dzlzdzU4dTlmEAEazgF7ImFueSI6eyJ0eXBlX3VybCI6ICIvdGhvcmNoYWluLnNjaGVkdWxlci52MS5Nc2dTY2hlZHVsZUV4ZWN1dGVDb250cmFjdCIsInZhbHVlIjogIkNrQjBkR2h2Y2pFMGFHb3lkR0YyY1RobWNHVnpaSGQ0ZUdOMU5EUnlkSGt6YUdnNU1IWm9kV3B5ZG1OdGMzUnNOSHB5TTNSNGJXWjJkemx6ZHpVNGRUbG1FQUVhRW5zaVpHOGlPaUp6YjIxbGRHaHBibWNpZlE9PSJ9fQ==",
+      },
+  }
+sender: {{ addr_thor_dog }}
+gas: 200000
+---
+type: create-blocks
+count: 1 # height 7
+---
+# The scheduling tx itself emits schedule_add for height 8, and the entry exists.
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .txs[0].result.events[] | select(.type == "schedule_add") | .height == "8"
+---
+type: check
+endpoint: http://localhost:1317/schedule/8
+asserts:
+  - .schedule.msgs | length == 1
+---
+type: create-blocks
+count: 1 # height 8 - the valid callback fires under the high cap
+---
+# Observable effect PRESENT: the callback ran at EndBlock and forwarded the inner
+# schedule, emitting a schedule_add end-block event for height 9.
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .end_block_events[] | select(.type == "schedule_add") | .height == "9"
+---
+########################################################################################
+# Part B: exempt from the block cap. Schedule the same valid callback under the
+# high cap (after=4 -> fires at height 13), then lower WasmMaxGasPerBlock before
+# it fires. Because scheduled callbacks are exempt from WasmMaxGasPerBlock, the
+# callback still runs at EndBlock and still emits its schedule_add.
+########################################################################################
+# Executed at height 9, after=4 schedules the valid recursive callback for height 13.
+# (The height-9 {"do":"something"} callback left over from Part A also fires here
+# and fails harmlessly; we assert only on this tx's events.)
+type: tx-execute-contract
+contract: "tthor14hj2tavq8fpesdwxxcu44rty3hh90vhujrvcmstl4zr3txmfvw9sw58u9f"
+msg:
+  {
+    "any":
+      {
+        "type_url": "/thorchain.scheduler.v1.MsgScheduleExecuteContract",
+        "value": "CkB0dGhvcjE0aGoydGF2cThmcGVzZHd4eGN1NDRydHkzaGg5MHZodWpydmNtc3RsNHpyM3R4bWZ2dzlzdzU4dTlmEAQazgF7ImFueSI6eyJ0eXBlX3VybCI6ICIvdGhvcmNoYWluLnNjaGVkdWxlci52MS5Nc2dTY2hlZHVsZUV4ZWN1dGVDb250cmFjdCIsInZhbHVlIjogIkNrQjBkR2h2Y2pFMGFHb3lkR0YyY1RobWNHVnpaSGQ0ZUdOMU5EUnlkSGt6YUdnNU1IWm9kV3B5ZG1OdGMzUnNOSHB5TTNSNGJXWjJkemx6ZHpVNGRUbG1FQUVhRW5zaVpHOGlPaUp6YjIxbGRHaHBibWNpZlE9PSJ9fQ==",
+      },
+  }
+sender: {{ addr_thor_dog }}
+gas: 200000
+---
+type: create-blocks
+count: 1 # height 9
+---
+# The scheduling tx ran under the high cap and scheduled the callback for height 13.
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .txs[0].result.events[] | select(.type == "schedule_add") | .height == "13"
+---
+# Now drop the per-block allowance below the callback cost. This takes effect for
+# the EndBlock execution at height 13, not for the already-broadcast scheduling tx.
+type: tx-mimir
+key: WasmMaxGasPerBlock
+value: 1000
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1 # height 10 - low cap now active
+---
+type: create-blocks
+count: 1 # height 11 - buffer
+---
+type: check
+endpoint: http://localhost:1317/schedule/13
+asserts:
+  - .schedule.msgs | length == 1
+---
+type: create-blocks
+count: 1 # height 12
+---
+type: create-blocks
+count: 1 # height 13 - the callback runs in EndBlock despite the low block cap
+---
+# Observable effect PRESENT: the callback is exempt from WasmMaxGasPerBlock, so it
+# runs and forwards the inner schedule, emitting a schedule_add end-block event
+# for height 14 even though the block cap is well below the callback cost.
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .end_block_events[] | select(.type == "schedule_add") | .height == "14"
+---
+type: create-blocks
+count: 1 # height 14
+---
+# The chain is still producing blocks after the EndBlock callback ran.
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .header.height == 14
+---
+########################################################################################
+# Part C: a scheduled callback that exceeds WasmMaxGasPerTx. Two callbacks share
+# height 21: first a "heavy" one whose forwarded schedule carries a 3000-byte
+# payload, then the "light" recursive callback from Part A. With WasmMaxGasPerTx
+# set between their costs, the heavy callback runs out of gas inside EndBlock;
+# the scheduler must recover it, discard its writes and events, still run the
+# light callback, remove the height's schedule and keep producing blocks.
+########################################################################################
+# Lift Part B's low block cap so the scheduling txs below are not stopped by it.
+type: tx-mimir
+key: WasmMaxGasPerBlock
+value: 1000000000
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1 # height 15
+---
+# Executed at height 16, after=5 schedules the heavy callback for height 21. When
+# it fires it forwards a 3000-byte {"do":"xx.."} schedule for height 22.
+type: tx-execute-contract
+contract: "tthor14hj2tavq8fpesdwxxcu44rty3hh90vhujrvcmstl4zr3txmfvw9sw58u9f"
+msg:
+  {
+    "any":
+      {
+        "type_url": "/thorchain.scheduler.v1.MsgScheduleExecuteContract",
+        "value": "CkB0dGhvcjE0aGoydGF2cThmcGVzZHd4eGN1NDRydHkzaGg5MHZodWpydmNtc3RsNHpyM3R4bWZ2dzlzdzU4dTlmEAUa4iB7ImFueSI6eyJ0eXBlX3VybCI6ICIvdGhvcmNoYWluLnNjaGVkdWxlci52MS5Nc2dTY2hlZHVsZUV4ZWN1dGVDb250cmFjdCIsInZhbHVlIjogIkNrQjBkR2h2Y2pFMGFHb3lkR0YyY1RobWNHVnpaSGQ0ZUdOMU5EUnlkSGt6YUdnNU1IWm9kV3B5ZG1OdGMzUnNOSHB5TTNSNGJXWjJkemx6ZHpVNGRUbG1FQUVhd1JkN0ltUnZJam9pZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNGVIaDRlSGg0ZUhoNEluMD0ifX0=",
+      },
+  }
+sender: {{ addr_thor_dog }}
+gas: 2000000
+---
+type: create-blocks
+count: 1 # height 16
+---
+# Executed at height 17, after=4 schedules the light callback for the same height
+# 21, behind the heavy one. When it fires it forwards {"do":"something"} for 23.
+type: tx-execute-contract
+contract: "tthor14hj2tavq8fpesdwxxcu44rty3hh90vhujrvcmstl4zr3txmfvw9sw58u9f"
+msg:
+  {
+    "any":
+      {
+        "type_url": "/thorchain.scheduler.v1.MsgScheduleExecuteContract",
+        "value": "CkB0dGhvcjE0aGoydGF2cThmcGVzZHd4eGN1NDRydHkzaGg5MHZodWpydmNtc3RsNHpyM3R4bWZ2dzlzdzU4dTlmEAQazgF7ImFueSI6eyJ0eXBlX3VybCI6ICIvdGhvcmNoYWluLnNjaGVkdWxlci52MS5Nc2dTY2hlZHVsZUV4ZWN1dGVDb250cmFjdCIsInZhbHVlIjogIkNrQjBkR2h2Y2pFMGFHb3lkR0YyY1RobWNHVnpaSGQ0ZUdOMU5EUnlkSGt6YUdnNU1IWm9kV3B5ZG1OdGMzUnNOSHB5TTNSNGJXWjJkemx6ZHpVNGRUbG1FQUlhRW5zaVpHOGlPaUp6YjIxbGRHaHBibWNpZlE9PSJ9fQ==",
+      },
+  }
+sender: {{ addr_thor_dog }}
+gas: 2000000 # it rewrites height 21's whole schedule, heavy payload included
+---
+type: create-blocks
+count: 1 # height 17
+---
+# Lower the per-callback allowance between the light and the heavy callback's cost
+# (measured ~16k and ~111k SDK gas, both far below MaxScheduleExecGas, so only
+# WasmMaxGasPerTx can stop the heavy one).
+type: tx-mimir
+key: WasmMaxGasPerTx
+value: 50000
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1 # height 18
+---
+type: check
+endpoint: http://localhost:1317/schedule/21
+asserts:
+  - .schedule.msgs | length == 2
+---
+type: create-blocks
+count: 2 # heights 19-20
+---
+type: create-blocks
+count: 1 # height 21 - heavy callback runs out of gas, light callback still runs
+---
+# Only the light callback committed: one schedule_start, its schedule_add for 23,
+# and nothing from the heavy callback (no schedule_add for 22).
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - '[.end_block_events[] | select(.type == "schedule_start")] | length == 1'
+  - '[.end_block_events[] | select(.type == "schedule_add")] | length == 1'
+  - .end_block_events[] | select(.type == "schedule_add") | .height == "23"
+  - '[.end_block_events[] | select(.type == "schedule_end")] | length == 1'
+---
+# The heavy callback's write was rolled back; the light one's was kept.
+type: check
+endpoint: http://localhost:1317/schedule/22
+asserts:
+  - (.schedule.msgs // []) | length == 0
+---
+type: check
+endpoint: http://localhost:1317/schedule/23
+asserts:
+  - .schedule.msgs | length == 1
+---
+# Height 21's schedule was removed after execution.
+type: check
+endpoint: http://localhost:1317/schedule/21
+asserts:
+  - (.schedule.msgs // []) | length == 0
+---
+type: create-blocks
+count: 1 # height 22
+---
+# The chain keeps producing blocks after the out-of-gas EndBlock callback.
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .header.height == 22

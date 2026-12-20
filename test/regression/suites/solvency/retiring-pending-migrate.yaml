@@ -1,0 +1,152 @@
+########################################################################################
+## A retiring vault's pending MIGRATE stays netted out of its solvency check for the
+## migrate lifetime, not only the rolling signing window. Bifrost keeps a MIGRATE that
+## long (once THORNode lists MigrateSigningWindow), so a migrate broadcast after the rolling window
+## must not read as a gap, while a real shortfall still halts.
+## - SigningTransactionPeriod is set to 1 by mimir: the rolling scan (GetConfigInt64)
+##   then covers 1 block, while the migrate lifetime uses the raw constant
+##   (300 x 10), as migrateFunds does. The reports come at age ~12, past a
+##   mimir-based lifetime (1 x 10), so a lifetime read from mimir would halt
+## - fox is retiring, holds 0.5 BTC and has MIGRATE:2 (0.2 BTC to dog) pending
+## - past the rolling window, fox reports 0.3 BTC (the migrate left the wallet,
+##   not yet observed): solvent, no halt
+## - fox then reports 0.05 BTC (0.25 BTC short beyond the migrate, over
+##   PermittedSolvencyGapUSD): BTC halts
+########################################################################################
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-pool-state.yaml" }}
+---
+type: state
+genesis:
+  app_state:
+    thorchain:
+      mimirs:
+        - key: DollarsPerRune
+          value: "500000000"
+        # no fresh migrate: the only pending migrate is the one under test
+        - key: FundMigrationInterval
+          value: "0"
+        - key: SigningTransactionPeriod
+          value: "1"
+      # export invariant: vaults (1.5 BTC) == pool + queued outbounds (0.2 BTC)
+      pools:
+        - LP_units: "100000000000"
+          asset: BTC.BTC
+          balance_asset: "130000000"
+          balance_rune: "100000000000"
+          decimals: "8"
+          pending_inbound_asset: "0"
+          pending_inbound_rune: "0"
+          status: Available
+          synth_units: "0"
+      vaults:
+        - block_height: "0"
+          chains:
+            - THOR
+            - BTC
+            - LTC
+            - BCH
+            - ETH
+            - DOGE
+            - AVAX
+            - GAIA
+          coins:
+            - amount: "50000000"
+              asset: BTC.BTC
+              decimals: "8"
+          inbound_tx_count: "1"
+          membership:
+            - {{ pubkey_dog }}
+          pub_key: {{ pubkey_fox }}
+          status: RetiringVault
+          type: AsgardVault
+          pending_tx_block_heights:
+            - "2"
+      tx_outs:
+        - height: "2"
+          tx_array:
+            - chain: BTC
+              to_address: {{ addr_btc_dog }}
+              vault_pub_key: {{ pubkey_fox }}
+              coin:
+                asset: BTC.BTC
+                amount: "20000000"
+                decimals: "8"
+              memo: "MIGRATE:2"
+              max_gas:
+                - asset: BTC.BTC
+                  amount: "10000"
+                  decimals: "8"
+              gas_rate: "7"
+              in_hash: "0000000000000000000000000000000000000000000000000000000000000000"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vault/{{ pubkey_fox }}
+asserts:
+  - .status == "RetiringVault"
+  - .coins[]|select(.asset == "BTC.BTC")|.amount == "50000000"
+  - .pending_tx_block_heights == [2]
+---
+########################################################################################
+# step past the 1-block rolling window and a 10-block mimir-based lifetime
+# (the migrate is still pending)
+########################################################################################
+type: create-blocks
+count: 12
+---
+type: check
+endpoint: http://localhost:1317/thorchain/lastblock
+asserts:
+  - .[0].thorchain == 13
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vault/{{ pubkey_fox }}
+asserts:
+  - .status == "RetiringVault"
+  - .pending_tx_block_heights == [2]
+---
+########################################################################################
+# the migrate has left the wallet but is not yet observed: solvent
+########################################################################################
+type: tx-solvency
+signer: {{ addr_thor_dog }}
+chain: "BTC"
+pub_key: {{ pubkey_fox }}
+coins:
+  - amount: "30000000"
+    asset: "BTC.BTC"
+    decimals: 8
+Height: 1
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/mimir
+asserts:
+  - (.SOLVENCYHALTBTCCHAIN // 0) == 0
+---
+########################################################################################
+# 0.25 BTC short beyond the pending migrate: insolvent, BTC halts
+########################################################################################
+type: tx-solvency
+signer: {{ addr_thor_dog }}
+chain: "BTC"
+pub_key: {{ pubkey_fox }}
+coins:
+  - amount: "5000000"
+    asset: "BTC.BTC"
+    decimals: 8
+Height: 2
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/mimir
+asserts:
+  - .SOLVENCYHALTBTCCHAIN > 0

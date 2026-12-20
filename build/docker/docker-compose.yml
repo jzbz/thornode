@@ -1,0 +1,1252 @@
+########################################################################################
+# Config
+########################################################################################
+
+# tss-lib-private is a private GitLab subgroup repo. The Dockerfiles that fetch
+# Go modules (build/docker/Dockerfile, build/docker/cli/Dockerfile,
+# tools/events/Dockerfile, ci/Dockerfile.simtest, ci/Dockerfile.regtest) use
+# `--mount=type=secret,id=go_private_auth,required=false`. Pipe
+# GO_PRIVATE_GIT_CREDENTIAL ("user:token", set by the Makefile or
+# scripts/ci-go-private-auth.sh) through to every `docker compose build` here
+# so cache-miss rebuilds work in CI. Local builds without it still work because
+# the mount is optional and falls back to anonymous fetch (which is fine for
+# non-private repos, and the dev presumably has their own git auth for the
+# private one).
+secrets:
+  go_private_auth:
+    environment: GO_PRIVATE_GIT_CREDENTIAL
+
+volumes:
+  cli: {}
+  thornode: {}
+  thornode-cat: {}
+  thornode-fox: {}
+  thornode-pig: {}
+  thornode-frog: {}
+  bifrost: {}
+  bifrost-cat: {}
+  bifrost-fox: {}
+  bifrost-pig: {}
+  bifrost-frog: {}
+  monero-daemon: {}
+  monero-wallet: {}
+  xmr-frost-data: {}
+  xmr-frost-data-cat: {}
+  xmr-frost-data-fox: {}
+  xmr-frost-data-pig: {}
+  xmr-frost-data-frog: {}
+  xmr-sim-data: {}
+
+########################################################################################
+# Services
+########################################################################################
+
+services:
+  _thorchain: &thorchain-defaults
+    profiles:
+      - _
+    restart: unless-stopped
+    # Use a local tag so that it is never pulled from a remote registry
+    image: thornode:mocknet
+    environment: &thorchain-environment
+      CHAIN_ID: thorchain
+      SIGNER_NAME: thorchain
+      SIGNER_PASSWD: password
+      THOR_COSMOS_GRPC_ENABLE: true
+      # Mocknet uses one-second blocks; keep jail longer than the 45s signing timeout.
+      # THORNode and Bifrost must use the same mocknet constant override.
+      JAIL_TIME_KEYSIGN: "${JAIL_TIME_KEYSIGN:-60}"
+    logging: &logging
+      driver: "json-file"
+      options:
+        max-size: "256m"
+        max-file: "3"
+
+  ######################################################################################
+  # THORChain
+  ######################################################################################
+
+  # ------------------------------ cli ------------------------------
+
+  cli:
+    profiles:
+      - _
+    build:
+      context: ../..
+      dockerfile: ./build/docker/cli/Dockerfile
+      args:
+        DOCKER_MIRROR: ${DOCKER_MIRROR:-}
+      secrets:
+        - go_private_auth
+    environment:
+      <<: *thorchain-environment
+    entrypoint: /bin/bash
+    command:
+      - --init-file
+      - /cli/bashrc
+    working_dir: /root
+    volumes:
+      - cli:/root
+      - "./cli/:/cli"
+
+  # ------------------------------ events ------------------------------
+
+  events:
+    build:
+      context: ../..
+      dockerfile: ./tools/events/Dockerfile
+      args:
+        TAG: mocknet
+        DOCKER_MIRROR: ${DOCKER_MIRROR:-}
+      secrets:
+        - go_private_auth
+    environment:
+      CONSOLE: 1
+      ENDPOINTS_THORNODE: http://thornode:1317
+      ENDPOINTS_MIDGARD: http://midgard:8080
+      NETWORK: mocknet
+      SCAN_START: 1
+      SCAN_STOP: -1
+      # output everything
+      THRESHOLDS_USD_VALUE: 0
+      THRESHOLDS_RUNE_VALUE: 0
+      THRESHOLDS_DELTA_USD_VALUE: 0
+      THRESHOLDS_DELTA_PERCENT: 0
+
+  # ------------------------------ thornode ------------------------------
+
+  # Common configuration for thornode, used by single node and cluster nodes
+  _thornode: &thornode
+    <<: *thorchain-defaults
+    hostname: thornode # required for genesis.sh
+    depends_on:
+      - polygon
+      - ethereum
+      - avalanche
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment: &thornode-environment
+      <<: *thorchain-environment
+      SEED: thornode
+      SIGNER_SEED_PHRASE: "dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog fossil"
+      THOR_BLOCK_TIME: ${BLOCK_TIME:-1s}
+      THOR_COSMOS_EBIFROST_ADDRESS: 0.0.0.0:50051
+      HARDFORK_BLOCK_HEIGHT: ${HARDFORK_BLOCK_HEIGHT:-}
+      NEW_GENESIS_TIME: ${NEW_GENESIS_TIME:-}
+      CHURN_MIGRATE_ROUNDS: 2
+      # Migration rounds (and ragnarok) run every FUND_MIGRATION_INTERVAL blocks.
+      # Chains with a migrate still unobserved skip a round (per-chain pending
+      # gate), so a short interval keeps multi-round migration without racing.
+      FUND_MIGRATION_INTERVAL: 15
+      # The genesis XMR keygen waits for bifrost to scan THOR blocks. 128 (the
+      # default) gated the simulation start; bifrost scans by about block 6.
+      XMR_MONOVAULT_GENESIS_DELAY_BLOCKS: 64
+      SIGNING_TRANSACTION_PERIOD: 120
+      EMISSION_CURVE: 100000
+      AVAX_HOST: ${AVAX_HOST:-http://avalanche:9650/ext/bc/C/rpc}
+      ETH_HOST: ${ETH_HOST:-http://ethereum:8545}
+      BASE_HOST: ${BASE_HOST:-http://base:8545}
+      POL_HOST: ${POL_HOST:-http://polygon:8545}
+      BSC_HOST: ${BSC_HOST:-http://binance-smart:8545}
+      XRP_HOST: ${XRP_HOST:-http://xrp:5005}
+
+      # mimir default overrides
+      HALT_CHURNING: 1
+      # This opt-in requires S00; develop still skips XMR keygen unconditionally.
+      # Production must leave it unset until the reviewed fleet is homogeneous.
+      ENABLE_MONOVAULT_KEYGEN: 1
+      HALT_SCANNER_XMR: "${HALT_SCANNER_XMR:-0}"
+      EVM_ALLOWANCE_CHECK_AVAX: 1
+      EVM_ALLOWANCE_CHECK_BASE: 1
+      EVM_ALLOWANCE_CHECK_BSC: 1
+      EVM_ALLOWANCE_CHECK_ETH: 1
+      EVM_ALLOWANCE_CHECK_POL: 1
+    ports:
+      - 26657:26657
+      - 26656:26656
+      - 1317:1317
+      - 6060:6060
+      - 50051:50051
+      - 9090:9090
+    volumes:
+      - "../scripts:/docker/scripts"
+      - thornode:/root/.thornode
+    entrypoint: /docker/scripts/genesis.sh
+    command:
+      - thornode
+      - start
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:26657/health"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      # Clean-volume mocknet boots can spend tens of seconds validating genesis,
+      # upgrading IAVL stores, and importing the first state before RPC is ready.
+      # Keep the container in "starting" during that bootstrap window so cluster
+      # depends_on checks do not abort while thornode is still legitimately coming up.
+      start_period: 60s
+
+  thornode:
+    <<: *thornode
+    # build is only on the main thornode service, not the cluster nodes
+    # this ensures the image is built only once and shared by all (including bifrost)
+    build:
+      context: ../..
+      dockerfile: ./build/docker/Dockerfile
+      args:
+        TAG: mocknet
+        DOCKER_MIRROR: ${DOCKER_MIRROR:-}
+      secrets:
+        - go_private_auth
+    profiles:
+      - thornode
+      - mocknet
+      - mocknet-cluster
+
+  # ------------------------------ bifrost ------------------------------
+
+  bifrost: &bifrost
+    <<: *thorchain-defaults
+    profiles:
+      - mocknet
+      - mocknet-cluster
+      - bifrost
+      - validator
+    depends_on: &bifrost-depends-on
+      - bitcoin
+      - bitcoin-cash
+      - dogecoin
+      - gaia
+      - litecoin
+      - monero-daemon
+      - monero-wallet-rpc
+      - xmr-frost-signer
+      - tron-supernode
+      - tron-fullnode
+      - thornode
+      - solana
+      - polygon
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment: &bifrost-environment
+      <<: *thorchain-environment
+      SIGNER_SEED_PHRASE: "dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog fossil"
+      CHAIN_API: thornode:1317
+      CHAIN_RPC: thornode:26657
+      BIFROST_THORCHAIN_CHAIN_EBIFROST: thornode:50051
+      BTC_HOST: ${BTC_HOST:-bitcoin:18443}
+      DOGE_HOST: ${DOGE_HOST:-dogecoin:18332}
+      BCH_HOST: ${BCH_HOST:-bitcoin-cash:28443}
+      LTC_HOST: ${LTC_HOST:-litecoin:38443}
+      ETH_HOST: ${ETH_HOST:-http://ethereum:8545}
+      AVAX_HOST: ${AVAX_HOST:-http://avalanche:9650/ext/bc/C/rpc}
+      GAIA_HOST: ${GAIA_HOST:-http://gaia:26657}
+      GAIA_GRPC_HOST: ${GAIA_GRPC_HOST:-gaia:9090}
+      THOR_BLOCK_TIME: ${BLOCK_TIME:-1s}
+      BLOCK_SCANNER_BACKOFF: ${BLOCK_SCANNER_BACKOFF:-1s}
+      PEER: ${PEER:-}
+      BIFROST_METRICS_PPROF_ENABLED: "true"
+      BIFROST_SIGNER_BACKUP_KEYSHARES: "true"
+      BIFROST_SIGNER_RESCHEDULE_BUFFER_BLOCKS: "5"
+      BIFROST_SIGNER_AUTO_OBSERVE: "false"
+      BIFROST_SIGNER_KEYGEN_TIMEOUT: 20s
+      BIFROST_SIGNER_FROST_KEYGEN_TIMEOUT: 300s
+      # Match config/default.yaml; cluster signing can exceed 6s under load.
+      BIFROST_SIGNER_KEYSIGN_TIMEOUT: 45s
+      BIFROST_CHAINS_AVAX_BLOCK_SCANNER_OBSERVATION_FLEXIBILITY_BLOCKS: "5"
+      BIFROST_CHAINS_BCH_BLOCK_SCANNER_OBSERVATION_FLEXIBILITY_BLOCKS: "5"
+      BIFROST_CHAINS_BTC_BLOCK_SCANNER_OBSERVATION_FLEXIBILITY_BLOCKS: "5"
+      BIFROST_CHAINS_DOGE_BLOCK_SCANNER_OBSERVATION_FLEXIBILITY_BLOCKS: "5"
+      BIFROST_CHAINS_ETH_BLOCK_SCANNER_OBSERVATION_FLEXIBILITY_BLOCKS: "5"
+      BIFROST_CHAINS_GAIA_BLOCK_SCANNER_OBSERVATION_FLEXIBILITY_BLOCKS: "5"
+      BIFROST_CHAINS_LTC_BLOCK_SCANNER_OBSERVATION_FLEXIBILITY_BLOCKS: "5"
+      BIFROST_CHAINS_BASE_BLOCK_SCANNER_OBSERVATION_FLEXIBILITY_BLOCKS: "5"
+      # mocknet op-geth mines BASE every BLOCK_TIME (3s), not mainnet's ~200ms post-Denim:
+      # undo default.yaml's 200ms override so the health gate uses the chain constant.
+      BIFROST_CHAINS_BASE_BLOCK_SCANNER_APPROXIMATE_BLOCK_TIME: 0s
+      # mocknet zebra mines ZEC every BLOCK_TIME, not mainnet's 25s post-NU7: undo
+      # default.yaml's 25s override so mocknet keeps using the chain constant.
+      BIFROST_CHAINS_ZEC_BLOCK_SCANNER_APPROXIMATE_BLOCK_TIME: 0s
+      BIFROST_CHAINS_XRP_BLOCK_SCANNER_OBSERVATION_FLEXIBILITY_BLOCKS: "5"
+
+      # faster solvency cadence for mocknet/simulation
+      BIFROST_CHAINS_AVAX_SOLVENCY_BLOCKS: "10"
+      BIFROST_CHAINS_BCH_SOLVENCY_BLOCKS: "10"
+      BIFROST_CHAINS_BSC_SOLVENCY_BLOCKS: "10"
+      BIFROST_CHAINS_BTC_SOLVENCY_BLOCKS: "10"
+      BIFROST_CHAINS_DOGE_SOLVENCY_BLOCKS: "10"
+      BIFROST_CHAINS_ETH_SOLVENCY_BLOCKS: "10"
+      BIFROST_CHAINS_GAIA_SOLVENCY_BLOCKS: "10"
+      BIFROST_CHAINS_NOBLE_SOLVENCY_BLOCKS: "10"
+      BIFROST_CHAINS_LTC_SOLVENCY_BLOCKS: "10"
+      BIFROST_CHAINS_BASE_SOLVENCY_BLOCKS: "10"
+      BIFROST_CHAINS_POL_SOLVENCY_BLOCKS: "10"
+      BIFROST_CHAINS_TRON_SOLVENCY_BLOCKS: "10"
+      BIFROST_CHAINS_XRP_SOLVENCY_BLOCKS: "10"
+      BIFROST_CHAINS_SOL_SOLVENCY_BLOCKS: "10"
+      BIFROST_CHAINS_XMR_SOLVENCY_BLOCKS: "10"
+      BIFROST_CHAINS_ZEC_SOLVENCY_BLOCKS: "10"
+
+      # mocknet/simulation: keep this low so Cosmos (GAIA/NOBLE) fee reporting
+      # initializes quickly without requiring many observed txs; not a mainnet setting
+      BIFROST_COSMOS_GAS_CACHE_TRANSACTION: 2
+
+      # maintain historical gas behavior for hard-coded smoke test values
+      BIFROST_CHAINS_ETH_BLOCK_SCANNER_MAX_GAS_LIMIT: 80000
+      BIFROST_CHAINS_AVAX_BLOCK_SCANNER_MAX_GAS_LIMIT: 80000
+      BIFROST_CHAINS_BSC_BLOCK_SCANNER_MAX_GAS_LIMIT: 80000
+      BIFROST_CHAINS_BASE_BLOCK_SCANNER_MAX_GAS_LIMIT: 80000
+
+      # enable btc
+      BIFROST_CHAINS_BTC_DISABLED: "${BIFROST_CHAINS_BTC_DISABLED:-false}"
+
+      # enable bch
+      BIFROST_CHAINS_BCH_DISABLED: "${BIFROST_CHAINS_BCH_DISABLED:-false}"
+
+      # enable ltc
+      BIFROST_CHAINS_LTC_DISABLED: "${BIFROST_CHAINS_LTC_DISABLED:-false}"
+
+      # enable doge
+      BIFROST_CHAINS_DOGE_DISABLED: "${BIFROST_CHAINS_DOGE_DISABLED:-false}"
+
+      # enable eth
+      BIFROST_CHAINS_ETH_DISABLED: "${BIFROST_CHAINS_ETH_DISABLED:-false}"
+
+      # enable avax
+      BIFROST_CHAINS_AVAX_DISABLED: "${BIFROST_CHAINS_AVAX_DISABLED:-false}"
+
+      # enable bsc
+      BIFROST_CHAINS_BSC_DISABLED: "${BIFROST_CHAINS_BSC_DISABLED:-false}"
+      BIFROST_CHAINS_BSC_RPC_HOST: ${BSC_HOST:-http://binance-smart:8545}
+
+      # enable base
+      BIFROST_CHAINS_BASE_DISABLED: "${BIFROST_CHAINS_BASE_DISABLED:-false}"
+      BIFROST_CHAINS_BASE_RPC_HOST: http://base:8545
+
+      # enable xrp
+      BIFROST_CHAINS_XRP_DISABLED: "${BIFROST_CHAINS_XRP_DISABLED:-false}"
+      BIFROST_CHAINS_XRP_RPC_HOST: http://xrp:5005
+      BIFROST_CHAINS_XRP_CHAIN_NETWORK: "1234"
+
+      # enable xmr
+      BIFROST_CHAINS_XMR_DISABLED: "${BIFROST_CHAINS_XMR_DISABLED:-false}"
+      BIFROST_CHAINS_XMR_RPC_HOST: http://monero-daemon:18081
+      BIFROST_CHAINS_XMR_CHAIN_HOST: http://monero-wallet-rpc:18082
+      BIFROST_CHAINS_XMR_CHAIN_NETWORK: "mocknet"
+      BIFROST_CHAINS_XMR_DISABLE_TLS: "true"
+      # Follow fast mocknet blocks and retry signer throttling without a 30s pause.
+      BIFROST_CHAINS_XMR_BLOCK_SCANNER_BLOCK_HEIGHT_DISCOVER_BACK_OFF: "${BLOCK_SCANNER_BACKOFF:-1s}"
+      BIFROST_CHAINS_XMR_SIGNER_ENDPOINT: "http://xmr-frost-signer:8283"
+      # Fixed credentials are confined to loopback-only local mocknet services.
+      # Production-like XMR Compose files require an explicit random bearer.
+      BIFROST_CHAINS_XMR_SIGNER_AUTHORIZATION_BEARER: "${XMR_FROST_AUTH_BEARER:-xmr-frost-mocknet-token}"
+      BIFROST_CHAINS_XMR_SIGNER_EXPECTED_NETWORK: "mocknet"
+      BIFROST_CHAINS_XMR_SIGNER_ALLOW_INSECURE_HTTP: "true"
+
+      # enable tron
+      BIFROST_CHAINS_TRON_DISABLED: "${BIFROST_CHAINS_TRON_DISABLED:-false}"
+      BIFROST_CHAINS_TRON_API_HOST: http://tron-fullnode:8090
+      BIFROST_CHAINS_TRON_RPC_HOST: http://tron-fullnode:8091
+
+      # enable gaia
+      BIFROST_CHAINS_GAIA_DISABLED: "${BIFROST_CHAINS_GAIA_DISABLED:-false}"
+      BIFROST_CHAINS_GAIA_RPC_HOST: ${GAIA_HOST:-http://gaia:26657}
+      BIFROST_CHAINS_GAIA_COSMOS_GRPC_HOST: ${GAIA_GRPC_HOST:-gaia:9090}
+      BIFROST_CHAINS_GAIA_COSMOS_CHAIN_ID: "localgaia"
+
+      # enable noble
+      BIFROST_CHAINS_NOBLE_DISABLED: "${BIFROST_CHAINS_NOBLE_DISABLED:-false}"
+      BIFROST_CHAINS_NOBLE_RPC_HOST: http://noble:26657
+      BIFROST_CHAINS_NOBLE_COSMOS_GRPC_HOST: "noble:9090"
+      BIFROST_CHAINS_NOBLE_COSMOS_CHAIN_ID: "localnoble"
+
+      # enable solana
+      BIFROST_CHAINS_SOL_DISABLED: "${BIFROST_CHAINS_SOL_DISABLED:-false}"
+      BIFROST_CHAINS_SOL_RPC_HOST: ${SOL_HOST:-http://solana:8899}
+
+      # enable polygon
+      BIFROST_CHAINS_POL_DISABLED: "${BIFROST_CHAINS_POL_DISABLED:-false}"
+      BIFROST_CHAINS_POL_RPC_HOST: ${BIFROST_CHAINS_POL_RPC_HOST:-http://polygon:8545}
+
+      BIFROST_CHAINS_ZEC_DISABLED: "${BIFROST_CHAINS_ZEC_DISABLED:-false}"
+      BIFROST_CHAINS_ZEC_RPC_HOST: "${BIFROST_CHAINS_ZEC_RPC_HOST:-http://zcash:18232}"
+
+      # disable sui
+      BIFROST_CHAINS_SUI_DISABLED: "true"
+
+      # disable cardano
+      BIFROST_CHAINS_ADA_DISABLED: "true"
+
+      # set fixed gas rate for evm chains
+      BIFROST_CHAINS_ETH_BLOCK_SCANNER_FIXED_GAS_RATE: 20_000_000_000 # 20 gwei
+      BIFROST_CHAINS_AVAX_BLOCK_SCANNER_FIXED_GAS_RATE: 100_000_000_000 # 100 navax
+      BIFROST_CHAINS_BSC_BLOCK_SCANNER_FIXED_GAS_RATE: 50_000_000_000 # 50 gwei
+      BIFROST_CHAINS_BASE_BLOCK_SCANNER_FIXED_GAS_RATE: 20_000_000_000 # 20 gwei
+      BIFROST_CHAINS_POL_BLOCK_SCANNER_FIXED_GAS_RATE: 500_000_000_000 # 500 gwei
+
+      # override bifrost whitelist tokens
+      BIFROST_CHAINS_AVAX_BLOCK_SCANNER_WHITELIST_TOKENS: "0x52C84043CD9c865236f11d9Fc9F56aa003c1f922,0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E,0x17aB05351fC94a1a67Bf3f56DdbB941aE6c63E25"
+      BIFROST_CHAINS_BSC_BLOCK_SCANNER_WHITELIST_TOKENS: "0x52C84043CD9c865236f11d9Fc9F56aa003c1f922,0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d,0x17aB05351fC94a1a67Bf3f56DdbB941aE6c63E25"
+      BIFROST_CHAINS_BASE_BLOCK_SCANNER_WHITELIST_TOKENS: "0x52C84043CD9c865236f11d9Fc9F56aa003c1f922,0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913,0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf,0x17aB05351fC94a1a67Bf3f56DdbB941aE6c63E25"
+      BIFROST_CHAINS_POL_BLOCK_SCANNER_WHITELIST_TOKENS: "0x52C84043CD9c865236f11d9Fc9F56aa003c1f922,0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913,0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf,0x17aB05351fC94a1a67Bf3f56DdbB941aE6c63E25"
+
+      # attestation timing
+      BIFROST_ATTESTATION_GOSSIP_MIN_TIME_BETWEEN_ATTESTATIONS: 1s
+      BIFROST_ATTESTATION_GOSSIP_OBSERVE_RECONCILE_INTERVAL: 1s
+
+      # shorter solana scan interval
+      BIFROST_CHAINS_SOL_BLOCK_SCANNER_SOLANA_SCAN_INTERVAL: 1s
+
+    ports:
+      - 5040:5040
+      - 6040:6040
+      - 9000:9000
+    entrypoint: /docker/scripts/bifrost.sh
+    volumes:
+      - "../scripts:/docker/scripts"
+      - bifrost:/var/data/bifrost
+      - thornode:/root/.thornode
+    command: ["bifrost", "-p"]
+
+  # ------------------------------ midgard ------------------------------
+
+  midgard:
+    profiles:
+      - midgard
+    depends_on:
+      - midgard-db
+      - thornode
+    image: registry.gitlab.com/thorchain/midgard:develop
+    restart: unless-stopped
+    environment:
+      MIDGARD_THORCHAIN_THOR_NODE_URL: http://thornode:1317/thorchain
+      MIDGARD_THORCHAIN_TENDERMINT_URL: http://thornode:26657/websocket
+      MIDGARD_TIMESCALE_HOST: midgard-db
+      MIDGARD_THORCHAIN_LAST_CHAIN_BACKOFF: ${THOR_BLOCK_TIME:-2s}
+    ports:
+      - 8080:8080
+    logging: *logging
+
+  midgard-db:
+    profiles:
+      - midgard
+    image: ${DOCKER_MIRROR:-}timescale/timescaledb:2.13.0-pg15
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=midgard
+      - POSTGRES_PASSWORD=password
+    command: postgres -c 'max_connections=250'
+    logging: *logging
+
+  ######################################################################################
+  # THORChain Cluster
+  ######################################################################################
+
+  # ------------------------------ thornodes ------------------------------
+
+  thornode-cat:
+    <<: *thornode
+    profiles:
+      - mocknet-cluster
+    depends_on:
+      thornode:
+        condition: service_healthy
+    ports: []
+    hostname: thornode-cat
+    environment:
+      <<: *thornode-environment
+      PEER: thornode
+      SEED: thornode-cat
+      SEEDS: thornode,thornode-fox,thornode-pig
+      SIGNER_SEED_PHRASE: "cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat crawl"
+    volumes:
+      - "../scripts:/docker/scripts"
+      - thornode-cat:/root/.thornode
+    entrypoint: /docker/scripts/validator.sh
+
+  thornode-fox:
+    <<: *thornode
+    profiles:
+      - mocknet-cluster
+    depends_on:
+      thornode:
+        condition: service_healthy
+    ports: []
+    hostname: thornode-fox
+    environment:
+      <<: *thornode-environment
+      PEER: thornode
+      SEED: thornode-fox
+      SEEDS: thornode,thornode-cat,thornode-pig
+      SIGNER_SEED_PHRASE: "fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox filter"
+    volumes:
+      - "../scripts:/docker/scripts"
+      - thornode-fox:/root/.thornode
+    entrypoint: /docker/scripts/validator.sh
+
+  thornode-frog:
+    <<: *thornode
+    profiles:
+      - mocknet-cluster
+    depends_on:
+      thornode:
+        condition: service_healthy
+    ports: []
+    hostname: thornode-frog
+    environment:
+      <<: *thornode-environment
+      PEER: thornode
+      SEED: thornode-frog
+      SEEDS: thornode,thornode-cat,thornode-fox,thornode-pig
+      SIGNER_SEED_PHRASE: "frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog blossom"
+    volumes:
+      - "../scripts:/docker/scripts"
+      - thornode-frog:/root/.thornode
+    entrypoint: /docker/scripts/validator.sh
+
+  thornode-pig:
+    <<: *thornode
+    profiles:
+      - mocknet-cluster
+    depends_on:
+      thornode:
+        condition: service_healthy
+    ports: []
+    hostname: thornode-pig
+    environment:
+      <<: *thornode-environment
+      PEER: thornode
+      SEED: thornode-pig
+      SEEDS: thornode,thornode-cat,thornode-fox
+      SIGNER_SEED_PHRASE: "pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig quick"
+    volumes:
+      - "../scripts:/docker/scripts"
+      - thornode-pig:/root/.thornode
+    entrypoint: /docker/scripts/validator.sh
+
+  # ------------------------------ bifrosts ------------------------------
+
+  bifrost-cat:
+    <<: *bifrost
+    profiles:
+      - mocknet-cluster
+    depends_on:
+      - bitcoin
+      - bitcoin-cash
+      - dogecoin
+      - gaia
+      - litecoin
+      - monero-daemon
+      - monero-wallet-rpc
+      - xmr-frost-signer
+      - xmr-frost-signer-cat
+      - tron-supernode
+      - tron-fullnode
+      - thornode
+      - solana
+      - polygon
+    environment:
+      <<: *bifrost-environment
+      PEER: bifrost
+      CHAIN_API: thornode-cat:1317
+      CHAIN_RPC: thornode-cat:26657
+      BIFROST_THORCHAIN_CHAIN_EBIFROST: thornode-cat:50051
+      BIFROST_CHAINS_XMR_SIGNER_ENDPOINT: "http://xmr-frost-signer-cat:8283"
+      SIGNER_SEED_PHRASE: "cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat crawl"
+    ports:
+      - 5040
+      - 6041:6040 # host-side simulation readiness probe
+    volumes:
+      - "../scripts:/docker/scripts"
+      - bifrost-cat:/var/data/bifrost
+      - thornode-cat:/root/.thornode
+    command: ["bifrost"]
+
+  bifrost-fox:
+    <<: *bifrost
+    profiles:
+      - mocknet-cluster
+    depends_on:
+      - bitcoin
+      - bitcoin-cash
+      - dogecoin
+      - gaia
+      - litecoin
+      - monero-daemon
+      - monero-wallet-rpc
+      - xmr-frost-signer
+      - xmr-frost-signer-fox
+      - tron-supernode
+      - tron-fullnode
+      - thornode
+      - solana
+      - polygon
+    environment:
+      <<: *bifrost-environment
+      PEER: bifrost
+      CHAIN_API: thornode-fox:1317
+      CHAIN_RPC: thornode-fox:26657
+      BIFROST_THORCHAIN_CHAIN_EBIFROST: thornode-fox:50051
+      BIFROST_CHAINS_XMR_SIGNER_ENDPOINT: "http://xmr-frost-signer-fox:8283"
+      SIGNER_SEED_PHRASE: "fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox filter"
+    ports:
+      - 5040
+      - 6042:6040 # host-side simulation readiness probe
+    volumes:
+      - "../scripts:/docker/scripts"
+      - bifrost-fox:/var/data/bifrost
+      - thornode-fox:/root/.thornode
+    command: ["bifrost"]
+
+  bifrost-frog:
+    <<: *bifrost
+    profiles:
+      - mocknet-cluster
+    depends_on:
+      - bitcoin
+      - bitcoin-cash
+      - dogecoin
+      - gaia
+      - litecoin
+      - monero-daemon
+      - monero-wallet-rpc
+      - xmr-frost-signer
+      - xmr-frost-signer-frog
+      - tron-supernode
+      - tron-fullnode
+      - thornode
+      - solana
+      - polygon
+    environment:
+      <<: *bifrost-environment
+      PEER: bifrost
+      CHAIN_API: thornode-frog:1317
+      CHAIN_RPC: thornode-frog:26657
+      BIFROST_THORCHAIN_CHAIN_EBIFROST: thornode-frog:50051
+      BIFROST_CHAINS_XMR_SIGNER_ENDPOINT: "http://xmr-frost-signer-frog:8283"
+      SIGNER_SEED_PHRASE: "frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog blossom"
+    ports:
+      - 5040
+      - 6044:6040 # host-side simulation readiness probe
+    volumes:
+      - "../scripts:/docker/scripts"
+      - bifrost-frog:/var/data/bifrost
+      - thornode-frog:/root/.thornode
+    command: ["bifrost"]
+
+  bifrost-pig:
+    <<: *bifrost
+    profiles:
+      - mocknet-cluster
+    depends_on:
+      - bitcoin
+      - bitcoin-cash
+      - dogecoin
+      - gaia
+      - litecoin
+      - monero-daemon
+      - monero-wallet-rpc
+      - xmr-frost-signer
+      - xmr-frost-signer-pig
+      - tron-supernode
+      - tron-fullnode
+      - thornode
+      - solana
+      - polygon
+    environment:
+      <<: *bifrost-environment
+      PEER: bifrost
+      CHAIN_API: thornode-pig:1317
+      CHAIN_RPC: thornode-pig:26657
+      BIFROST_THORCHAIN_CHAIN_EBIFROST: thornode-pig:50051
+      BIFROST_CHAINS_XMR_SIGNER_ENDPOINT: "http://xmr-frost-signer-pig:8283"
+      SIGNER_SEED_PHRASE: "pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig quick"
+      # Test-only FROST DKG fault injection for `make test-simulation-xmr-keygen-recovery`;
+      # empty (the default) is a no-op.
+      XMR_FROST_KEYGEN_TEST_ROUND3_TIMEOUT_MS: ${XMR_KEYGEN_RECOVERY_ROUND3_TIMEOUT_MS:-}
+    ports:
+      - 5040
+      - 6043:6040 # host-side simulation readiness probe
+    volumes:
+      - "../scripts:/docker/scripts"
+      - bifrost-pig:/var/data/bifrost
+      - thornode-pig:/root/.thornode
+    command: ["bifrost"]
+
+  ######################################################################################
+  # Mock Clients
+  ######################################################################################
+
+  # ------------------------------ gaia ------------------------------
+
+  gaia:
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    restart: unless-stopped
+    image: registry.gitlab.com/thorchain/devops/node-launcher:gaia-daemon-27.2.0
+    volumes:
+      - "./mocknet:/mocknet"
+    environment:
+      BLOCK_TIME: ${BLOCK_TIME:-1s}
+    ports:
+      - "23357:26657"
+      - "9091:9090"
+      - "21317:1317"
+    command: /mocknet/init-gaia.sh
+
+  # ------------------------------ noble ------------------------------
+
+  noble:
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    restart: unless-stopped
+    image: registry.gitlab.com/thorchain/devops/node-launcher:noble-daemon-9.0.4
+    volumes:
+      - "./mocknet:/mocknet"
+    environment:
+      BLOCK_TIME: ${BLOCK_TIME:-1s}
+    ports:
+      - "20257:26657"
+      - "9092:9090"
+      - "22317:1317"
+    command: /mocknet/init-noble.sh
+
+  # ------------------------------ bitcoin ------------------------------
+
+  bitcoin:
+    user: root
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    image: registry.gitlab.com/thorchain/devops/node-launcher:bitcoin-daemon-26.2
+    restart: unless-stopped
+    environment:
+      BTC_MASTER_ADDR: ${BTC_MASTER_ADDR:-bcrt1qf4l5dlqhaujgkxxqmug4stfvmvt58vx2h44c39}
+      BLOCK_TIME: ${BLOCK_TIME:-1}
+    ports:
+      - 18443:18443
+      - 18444:18444
+    entrypoint: "/scripts/entrypoint-mock.sh"
+
+  # ------------------------------ bitcoin cash ------------------------------
+
+  bitcoin-cash:
+    user: root
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    image: registry.gitlab.com/thorchain/devops/node-launcher:bitcoin-cash-daemon-29.0.0
+    restart: unless-stopped
+    environment:
+      RPC_PORT: "28443"
+      BTC_MASTER_ADDR: ${BCH_MASTER_ADDR:-qpxh73huzlhjfzcccr03zkpd9nd3wsasegmrreet72}
+      BLOCK_TIME: ${BLOCK_TIME:-1}
+    ports:
+      - 28443:28443
+    entrypoint: "/scripts/entrypoint-mock.sh"
+
+  # ------------------------------ dogecoin ------------------------------
+
+  dogecoin:
+    user: root
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    image: registry.gitlab.com/thorchain/devops/node-launcher:dogecoin-daemon-1.14.9
+    restart: unless-stopped
+    # the entrypoint forwards SIGTERM so dogecoind can flush the chain on stop
+    stop_grace_period: 1m
+    volumes:
+      - "./mocknet:/mocknet"
+    environment:
+      BLOCK_TIME: ${BLOCK_TIME:-1}
+      DOGE_MASTER_ADDR: ${DOGE_MASTER_ADDR:-mnaioCtEGdw6bd6rWJ13Mbre1kN5rPa2Mo}
+    ports:
+      - 18332:18332
+    entrypoint: "/mocknet/dogecoin-entrypoint.sh"
+
+  # ------------------------------ litecoin ------------------------------
+
+  litecoin:
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    image: registry.gitlab.com/thorchain/devops/node-launcher:litecoin-daemon-0.21.4
+    restart: unless-stopped
+    environment:
+      BTC_MASTER_ADDR: ${LTC_MASTER_ADDR:-rltc1qf4l5dlqhaujgkxxqmug4stfvmvt58vx2fc03xm}
+      RPC_PORT: "38443"
+    ports:
+      - 38443:38443
+    volumes:
+      - "./mocknet:/mocknet"
+    entrypoint: "/mocknet/litecoin-entrypoint.sh"
+
+  # ------------------------------ ethereum ------------------------------
+
+  ethereum:
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    image: ${DOCKER_MIRROR:-}ethereum/client-go:v1.17.2
+    restart: unless-stopped
+    environment:
+      BLOCK_TIME: ${BLOCK_TIME:-2}
+    ports:
+      - 8545:8545
+      - 30301:30301
+      - 30303:30303
+    volumes:
+      - "../scripts:/docker/scripts"
+    entrypoint: /docker/scripts/mock/start-eth.sh
+
+  # ------------------------------ base ------------------------------
+
+  base:
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    image: us-docker.pkg.dev/oplabs-tools-artifacts/images/op-geth:v1.101609.1
+    restart: unless-stopped
+    environment:
+      BLOCK_TIME: ${BLOCK_TIME:-3}
+      OP_NODE_L1_ETH_RPC: ${ETH_HOST:-http://ethereum:8545}
+    ports:
+      - 8547:8545
+    volumes:
+      - "../scripts:/docker/scripts"
+    entrypoint: /docker/scripts/mock/start-eth.sh
+
+  # ------------------------------ xrp ------------------------------
+
+  xrp:
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    image: ${DOCKER_MIRROR:-}xrpllabsofficial/xrpld:3.1.2
+    restart: unless-stopped
+    environment:
+      BLOCK_TIME: ${BLOCK_TIME:-5}
+    ports:
+      - 5005:5005
+    volumes:
+      - "../scripts:/docker/scripts"
+    entrypoint: /docker/scripts/xrp/start-xrp.sh
+
+  # ------------------------------ monero ------------------------------
+
+  monero-daemon:
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    build:
+      context: ./mocknet/monero
+      dockerfile: Dockerfile
+      args:
+        DOCKER_MIRROR: ${DOCKER_MIRROR:-}
+    image: thornode-monero-mocknet:latest
+    restart: unless-stopped
+    entrypoint: /usr/local/bin/daemon-entrypoint.sh
+    volumes:
+      - monero-daemon:/var/lib/monero
+    ports:
+      - 18081:18081
+      - 18080:18080
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "curl",
+          "-sf",
+          "-H",
+          "Content-Type: application/json",
+          "-d",
+          '{"jsonrpc":"2.0","id":"0","method":"get_block_count"}',
+          "http://localhost:18081/json_rpc",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 10s
+
+  monero-wallet-rpc:
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    image: thornode-monero-mocknet:latest
+    restart: unless-stopped
+    depends_on:
+      monero-daemon:
+        condition: service_healthy
+    entrypoint: /usr/local/bin/wallet-entrypoint.sh
+    environment:
+      XMR_DAEMON_HOST: monero-daemon
+      XMR_DAEMON_PORT: "18081"
+      XMR_WALLET_NAME: mocknet
+      XMR_WALLET_PASSWORD: password
+    volumes:
+      - monero-wallet:/var/lib/monero-wallet
+    ports:
+      - 18082:18082
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "curl",
+          "-sf",
+          "-H",
+          "Content-Type: application/json",
+          "-d",
+          '{"jsonrpc":"2.0","id":"0","method":"get_address"}',
+          "http://localhost:18082/json_rpc",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 15s
+
+  # ------------------------------ xmr-frost-signer ------------------------------
+
+  xmr-frost-signer: &xmr-frost-signer
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    image: ${XMR_FROST_SIGNER_IMAGE:-registry.gitlab.com/thorchain/devops/serai/xmr-frost-signer:392adbc0@sha256:10adec2de86f35a53fc8c75413d7d08c9151ee6891c7de009a2f65523b2e21c9}
+    restart: unless-stopped
+    user: root
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >-
+        chown -R serai:serai /home/serai/xmr-frost &&
+        exec runuser -u serai -- /bin/sh -lc 'if [ -x /usr/local/bin/xmr-frost-signer ];
+        then exec /usr/local/bin/xmr-frost-signer; elif [ -x /bin/service ]; then
+        exec /bin/service; else echo >&2 "missing xmr-frost-signer entrypoint";
+        exit 127; fi'
+    depends_on:
+      monero-daemon:
+        condition: service_healthy
+    environment: &xmr-frost-signer-environment
+      XMR_FROST_LISTEN_ADDR: "0.0.0.0:8283"
+      XMR_FROST_DAEMON_URL: "http://monero-daemon:18081"
+      XMR_FROST_DATA_DIR: "/home/serai/xmr-frost"
+      XMR_FROST_CHAIN_NETWORK: "mocknet"
+      XMR_FROST_MAX_SIGN_SCAN_LAG_BLOCKS: "32"
+      XMR_FROST_MAX_REQUESTS_PER_SECOND: "256"
+      XMR_FROST_MAX_REQUESTS_PER_IP_SECOND: "64"
+      SIGNER_SEED_PHRASE: "dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog fossil"
+      # Must match Bifrost's local-only default above.
+      XMR_FROST_AUTH_BEARER: "${XMR_FROST_AUTH_BEARER:-xmr-frost-mocknet-token}"
+    volumes:
+      - xmr-frost-data:/home/serai/xmr-frost
+    ports:
+      - "127.0.0.1:8283:8283"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'curl -fsS -H "Authorization: Bearer $${XMR_FROST_AUTH_BEARER}" http://127.0.0.1:8283/v1/monero/chain/height >/dev/null',
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  xmr-frost-signer-cat:
+    <<: *xmr-frost-signer
+    profiles:
+      - mocknet-cluster
+    # Service-level YAML merges do not merge nested environment maps. Reapply
+    # the shared signer contract before overriding this node's identity.
+    environment:
+      <<: *xmr-frost-signer-environment
+      SIGNER_SEED_PHRASE: "cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat cat crawl"
+    volumes:
+      - xmr-frost-data-cat:/home/serai/xmr-frost
+    ports:
+      - "127.0.0.1:8285:8283" # host-side simulation readiness probe
+
+  xmr-frost-signer-fox:
+    <<: *xmr-frost-signer
+    profiles:
+      - mocknet-cluster
+    environment:
+      <<: *xmr-frost-signer-environment
+      SIGNER_SEED_PHRASE: "fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox fox filter"
+    volumes:
+      - xmr-frost-data-fox:/home/serai/xmr-frost
+    ports:
+      - "127.0.0.1:8286:8283" # host-side simulation readiness probe
+
+  xmr-frost-signer-frog:
+    <<: *xmr-frost-signer
+    environment:
+      <<: *xmr-frost-signer-environment
+      SIGNER_SEED_PHRASE: "frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog frog blossom"
+    profiles:
+      - mocknet-cluster
+    volumes:
+      - xmr-frost-data-frog:/home/serai/xmr-frost
+    ports:
+      - "127.0.0.1:8288:8283" # host-side simulation readiness probe
+
+  xmr-frost-signer-pig:
+    <<: *xmr-frost-signer
+    profiles:
+      - mocknet-cluster
+    environment:
+      <<: *xmr-frost-signer-environment
+      SIGNER_SEED_PHRASE: "pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig pig quick"
+    volumes:
+      - xmr-frost-data-pig:/home/serai/xmr-frost
+    ports:
+      - "127.0.0.1:8287:8283" # host-side simulation readiness probe
+
+  xmr-sim-helper:
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    # Keep simulation faucet/balance behavior independent from signer image upgrades.
+    # The signer image's faucet is a no-op in mocknet; this pinned helper build
+    # actually funds sim accounts, so the cluster sim can reach unlocked XMR balance.
+    image: ${XMR_SIM_HELPER_IMAGE:-registry.gitlab.com/thorchain/devops/serai/xmr-frost-signer@sha256:3f9c6b66a11e175741b914e401c09d0a048d833ca9a45000dd3d0bba4a659553}
+    restart: unless-stopped
+    user: root
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >-
+        chown -R serai:serai /home/serai/xmr-sim &&
+        exec runuser -u serai -- /bin/sh -lc 'if [ -x /usr/local/bin/xmr-frost-signer ];
+        then exec /usr/local/bin/xmr-frost-signer; elif [ -x /bin/service ]; then
+        exec /bin/service; else echo >&2 "missing xmr-frost-signer entrypoint";
+        exit 127; fi'
+    depends_on:
+      monero-daemon:
+        condition: service_healthy
+      monero-wallet-rpc:
+        condition: service_healthy
+      xmr-frost-signer:
+        condition: service_healthy
+    environment:
+      XMR_FROST_LISTEN_ADDR: "0.0.0.0:8284"
+      XMR_FROST_DAEMON_URL: "http://monero-daemon:18081"
+      XMR_FROST_DATA_DIR: "/home/serai/xmr-sim"
+      XMR_FROST_CHAIN_NETWORK: "mocknet"
+      XMR_FROST_MAX_SIGN_SCAN_LAG_BLOCKS: "32"
+      # This older faucet-helper pin implements the legacy RATE_LIMIT contract;
+      # keep it independent until S07 consolidates signer image references.
+      XMR_FROST_RATE_LIMIT_GLOBAL_RPS: "500"
+      XMR_FROST_RATE_LIMIT_GLOBAL_BURST: "5000"
+      XMR_FROST_RATE_LIMIT_PER_IP_RPS: "500"
+      XMR_FROST_RATE_LIMIT_PER_IP_BURST: "5000"
+      SIGNER_SEED_PHRASE: "dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog dog fossil"
+      XMR_FROST_AUTH_BEARER: "${XMR_SIM_HELPER_AUTH_BEARER:-xmr-sim-helper-mocknet-token}"
+      XMR_SIM_HELPER_ENABLED: "true"
+      XMR_SIM_HELPER_WALLET_RPC_URL: "http://monero-wallet-rpc:18082"
+    volumes:
+      - xmr-sim-data:/home/serai/xmr-sim
+    ports:
+      - "127.0.0.1:8284:8284"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'curl -fsS -H "Authorization: Bearer $${XMR_FROST_AUTH_BEARER}" http://127.0.0.1:8284/v1/monero/chain/height >/dev/null',
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  # ------------------------------ binance-smart ------------------------------
+
+  binance-smart:
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    image: registry.gitlab.com/thorchain/devops/node-launcher:binance-smart-daemon-1.4.18
+    restart: unless-stopped
+    environment:
+      BLOCK_TIME: ${BLOCK_TIME:-5}
+    ports:
+      - 8546:8545
+    volumes:
+      - "../scripts:/docker/scripts"
+    entrypoint: /docker/scripts/mock/start-eth.sh
+
+  # ------------------------------ avalanche ------------------------------
+
+  avalanche:
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    restart: unless-stopped
+    image: registry.gitlab.com/thorchain/devops/node-launcher:avalanche-daemon-1.14.2
+    volumes:
+      - "./mocknet/avax:/mocknet"
+    command:
+      - ./avalanchego
+      - --sybil-protection-enabled=false
+      - --network-id=local
+      - --http-host=0.0.0.0
+      - --chain-config-dir=/mocknet/configs
+      - --http-allowed-hosts=*
+      - --system-tracker-disk-required-available-space-percentage=0
+      - --system-tracker-disk-warning-available-space-percentage=0
+    ports:
+      - 9650:9650
+    environment:
+      RPC_PORT: "9650"
+
+  # ------------------------------ tron ------------------------------
+  # The fullnode must wait for the supernode to be healthy before starting.
+  # Starting the fullnode too early can trigger DUPLICATE_PEER / seed resolution
+  # races that leave it stuck at block 0 with no peers for the rest of the run.
+  # Waiting for several produced blocks and seeding via the stable service alias
+  # makes tron bootstrap deterministic in simulation.
+
+  tron-supernode:
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    restart: unless-stopped
+    image: registry.gitlab.com/thorchain/devops/node-launcher:tron-daemon-4.8.1
+    entrypoint: /mocknet/tron-entrypoint.sh
+    volumes:
+      - "./mocknet:/mocknet"
+    environment:
+      TRON_NODE_TYPE: mocknet-supernode
+    healthcheck:
+      # Wait for the supernode to produce several blocks before fullnode
+      # connects. On slower local Docker hosts, especially under amd64
+      # emulation, block production can lag long enough that a block-10 check
+      # trips false negatives even though the node is healthy and advancing.
+      test:
+        [
+          "CMD",
+          "curl",
+          "-sf",
+          "-X",
+          "POST",
+          "-H",
+          "Content-Type: application/json",
+          "-d",
+          '{"num":5}',
+          "http://localhost:8090/wallet/getblockbynum",
+        ]
+      interval: 3s
+      timeout: 5s
+      retries: 120
+      start_period: 20s
+
+  tron-fullnode:
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    restart: unless-stopped
+    image: registry.gitlab.com/thorchain/devops/node-launcher:tron-daemon-4.8.1
+    entrypoint: /mocknet/tron-entrypoint.sh
+    depends_on:
+      tron-supernode:
+        condition: service_healthy
+    links:
+      - tron-supernode:supernode
+    volumes:
+      - "./mocknet:/mocknet"
+    ports:
+      - "8090:8090"
+      - "8091:8091"
+    environment:
+      TRON_NODE_TYPE: mocknet-fullnode
+      TRON_SEED_NODE: tron-supernode:18888
+    healthcheck:
+      # The simulator signs TRON txs with wall-clock timestamps, but TRON sets tx
+      # expiration from the fullnode's latest block. Require a fresh fullnode tip
+      # and an active peer so mocknet cannot start when TRON txs will be stale or
+      # accepted locally without propagating to the block producer.
+      test:
+        - CMD-SHELL
+        - >
+          ts=$$(curl -sf localhost:8090/wallet/getnowblock |
+          jq -er '.block_header.raw_data.timestamp') &&
+          peers=$$(curl -sf localhost:8090/wallet/getnodeinfo |
+          jq -er '.currentConnectCount') &&
+          age=$$(( $$(date +%s) * 1000 - ts )) &&
+          [ $$age -ge 0 ] &&
+          [ $$age -lt 30000 ] &&
+          [ $$peers -gt 0 ]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+      start_period: 10s
+
+  # ------------------------------ solana ------------------------------
+
+  solana:
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    restart: unless-stopped
+    image: ${DOCKER_MIRROR:-}anzaxyz/agave:v2.3.8
+    volumes:
+      - "./mocknet/solana:/mocknet"
+    entrypoint: /mocknet/entrypoint.sh
+    ports:
+      - 8899:8899
+      - 8900:8900
+      - 10000:10000
+    environment:
+      RPC_PORT: "8899"
+      # Ed25519 master with SIGNER_PASSWD=password
+      AIRDROP_ADDRESS: "${SOL_MASTER_ADDR:-HfoxmVeom8Q1mJMQvuFZD945KBrUJHSVPKX9FWgay2uR}"
+      AIRDROP_AMOUNT: "10000"
+
+  # -------------------------- polygon ------------------------------
+
+  polygon:
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    restart: unless-stopped
+    # Docker Hub's 0xpolygon/bor is gone; Polygon publishes bor on ghcr.io now
+    # (oldest tag there is v2.6.3). Not behind DOCKER_MIRROR: the GitLab
+    # dependency proxy only proxies Docker Hub.
+    image: ghcr.io/0xpolygon/bor:v2.6.3@sha256:8d6bbd1cbdaa0e70746b95e375fed5fb4d6eae58edfdf3d49138c7a334449a95
+    ports:
+      - 8548:8545
+    volumes:
+      - ./mocknet/polygon:/mocknet
+    entrypoint: /mocknet/entrypoint.sh
+    command: >
+      server 
+      --allow-insecure-unlock
+      --dev 
+      --dev.period 2
+      --bor.withoutheimdall
+      --http 
+      --http.api=eth,net,web3,txpool,personal 
+      --http.addr=0.0.0.0 
+      --http.corsdomain="*" 
+      --http.vhosts="*"
+      --nodiscover 
+      --miner.etherbase=0x8db97C7cEcE249c2b98bDC0226Cc4C2A57BF52FC
+
+  # ------------------------------ zcash ------------------------------
+
+  zcash:
+    profiles:
+      - mocknet
+      - mocknet-cluster
+    image: ${DOCKER_MIRROR:-}zfnd/zebra:8.0.0
+    restart: unless-stopped
+    entrypoint: ["/etc/entrypoint.sh"]
+    environment:
+      BLOCK_TIME: ${BLOCK_TIME:-5}
+    volumes:
+      - "./mocknet/zcash/zebrad.toml:/etc/zebrad.toml"
+      - "./mocknet/zcash/entrypoint.sh:/etc/entrypoint.sh"
+    ports:
+      - 18232:18232

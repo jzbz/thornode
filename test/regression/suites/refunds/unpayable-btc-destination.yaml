@@ -1,0 +1,126 @@
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pools
+asserts:
+  - .|length == 1
+---
+########################################################################################
+# RUNE deposit to a BTC destination the signer cannot pay: a hash160 bech32-encoded
+# without the witness version, which reads as witness v3 with a 19-byte program.
+# The deposit is rejected, only the native fee is spent, and no outbound is queued.
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "300000000"
+    asset: "rune"
+memo: "=:BTC.BTC:tb1rsqsdv43tvudk96d84prp78qlpdfu5w7j4w3vl"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .|[..|select(.code?)]|length == 1
+  - ..|select(.code?).log|contains("cannot be paid")
+---
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/balances/{{ addr_thor_fox }}
+asserts:
+  - .balances[]|select(.denom == "rune")|.amount|tonumber == 2499998000000
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+########################################################################################
+# Same for a witness v2 destination with a valid bech32m checksum.
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "300000000"
+    asset: "rune"
+memo: "=:BTC.BTC:tb1zqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwxqergd3c8g7rusq3rqjsh"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .|[..|select(.code?)]|length == 1
+  - ..|select(.code?).log|contains("cannot be paid")
+---
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/balances/{{ addr_thor_fox }}
+asserts:
+  - .balances[]|select(.denom == "rune")|.amount|tonumber == 2499996000000
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+########################################################################################
+# A BTC inbound whose swap fails its limit refunds to the sender, not to a memo
+# refund address the signer cannot pay.
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "5000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "=:THOR.RUNE:{{ addr_thor_fox }}/tb1zqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwxqergd3c8g7rusq3rqjsh:999999999999999"
+    block_height: 4
+    finalise_height: 4
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 1
+  - .[0]|.in_hash == "{{ observe_txid 1 }}"
+  - .[0]|.to_address == "{{ addr_btc_fox }}"
+  - .[0]|.original_memo == "REFUND:{{ observe_txid 1 }}"
+---
+########################################################################################
+# Control: the same hash160 as a v0 address is paid.
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "300000000"
+    asset: "rune"
+memo: "=:BTC.BTC:tb1qrsqsdv43tvudk96d84prp78qlpdfu5w7k4nzf4"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 2
+  - .|map(select(.to_address == "tb1qrsqsdv43tvudk96d84prp78qlpdfu5w7k4nzf4"))|length == 1
+  - .[]|select(.to_address == "tb1qrsqsdv43tvudk96d84prp78qlpdfu5w7k4nzf4")|.coin.asset == "BTC.BTC"

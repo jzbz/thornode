@@ -1,0 +1,312 @@
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-eth-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pools
+asserts:
+  - .|length == 2
+---
+########################################################################################
+# An observed ETH inbound swapping to a BTC destination the signer cannot pay (a
+# hash160 bech32-encoded without the witness version) is refunded to the sender
+# in ETH, and no swap is queued.
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: ETH
+      from_address: {{ addr_eth_fox }}
+      to_address: {{ addr_eth_dog }}
+      coins:
+        - amount: "100000000"
+          asset: "ETH.ETH"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "ETH.ETH"
+      memo: "=:BTC.BTC:tb1rsqsdv43tvudk96d84prp78qlpdfu5w7j4w3vl"
+    block_height: 2
+    finalise_height: 2
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 1
+  - .[0]|.in_hash == "{{ observe_txid 1 }}"
+  - .[0]|.chain == "ETH"
+  - .[0]|.to_address == "{{ addr_eth_fox }}"
+  - .[0]|.original_memo == "REFUND:{{ observe_txid 1 }}"
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/swap
+asserts:
+  - .|length == 0
+---
+########################################################################################
+# Trade-account withdrawal to an unpayable BTC address fails, and the trade
+# balance is kept. A withdrawal to a payable address then succeeds.
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 2 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "10000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "trade+:{{ addr_thor_fox }}"
+    block_height: 3
+    finalise_height: 3
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/trade/account/{{ addr_thor_fox }}
+asserts:
+  - .|length == 1
+  - .[0].asset == "BTC~BTC"
+  - .[0].units|tonumber == 10000000
+---
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "10000000"
+    asset: "BTC~BTC"
+memo: "trade-:tb1rsqsdv43tvudk96d84prp78qlpdfu5w7j4w3vl"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .|[..|select(.code?)]|length == 1
+  - ..|select(.code?).log|contains("cannot be paid")
+---
+type: check
+endpoint: http://localhost:1317/thorchain/trade/account/{{ addr_thor_fox }}
+asserts:
+  - .|length == 1
+  - .[0].units|tonumber == 10000000
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|map(select(.chain == "BTC"))|length == 0
+---
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "10000000"
+    asset: "BTC~BTC"
+memo: "trade-:{{ addr_btc_fox }}"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|map(select(.chain == "BTC" and .to_address == "{{ addr_btc_fox }}"))|length == 1
+---
+########################################################################################
+# A THORName BTC alias the signer cannot pay is rejected; a payable one is set.
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "2000000000"
+    asset: "rune"
+memo: "~:unpay:BTC:tb1rsqsdv43tvudk96d84prp78qlpdfu5w7j4w3vl:{{ addr_thor_fox }}"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .|[..|select(.code?)]|length == 1
+  - ..|select(.code?).log|contains("cannot be paid")
+---
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "2000000000"
+    asset: "rune"
+memo: "~:unpay:BTC:tb1qrsqsdv43tvudk96d84prp78qlpdfu5w7k4nzf4:{{ addr_thor_fox }}"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/thorname/unpay
+asserts:
+  - .owner == "{{ addr_thor_fox }}"
+  - .aliases|map(select(.chain == "BTC" and .address == "tb1qrsqsdv43tvudk96d84prp78qlpdfu5w7k4nzf4"))|length == 1
+---
+########################################################################################
+# Secured-asset withdrawal to an unpayable BTC address fails, and the secured
+# balance is kept. A withdrawal to a payable address then succeeds.
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 3 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "10000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "secure+:{{ addr_thor_fox }}"
+    block_height: 4
+    finalise_height: 4
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/balances/{{ addr_thor_fox }}
+asserts:
+  - .balances|map(select(.denom == "btc-btc"))|.[0].amount|tonumber == 10000000
+---
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "10000000"
+    asset: "BTC-BTC"
+memo: "secure-:tb1rsqsdv43tvudk96d84prp78qlpdfu5w7j4w3vl"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .|[..|select(.code?)]|length == 1
+  - ..|select(.code?).log|contains("cannot be paid")
+---
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/balances/{{ addr_thor_fox }}
+asserts:
+  - .balances|map(select(.denom == "btc-btc"))|.[0].amount|tonumber == 10000000
+---
+type: check
+endpoint: http://localhost:1317/thorchain/securedasset/BTC-BTC
+asserts:
+  - .supply|tonumber == 10000000
+---
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "10000000"
+    asset: "BTC-BTC"
+memo: "secure-:{{ addr_btc_fox }}"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|map(select(.chain == "BTC" and .to_address == "{{ addr_btc_fox }}"))|length == 2
+---
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/balances/{{ addr_thor_fox }}
+asserts:
+  - .balances|map(select(.denom == "btc-btc"))|length == 0
+---
+########################################################################################
+# A RUNE-side add liquidity naming an unpayable BTC address is rejected, and no
+# pending LP is staged. One naming a payable address stages pending RUNE.
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "100000000"
+    asset: "rune"
+memo: "+:BTC.BTC:tb1rsqsdv43tvudk96d84prp78qlpdfu5w7j4w3vl"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .|[..|select(.code?)]|length == 1
+  - ..|select(.code?).log|contains("cannot be paid")
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/BTC.BTC/liquidity_providers
+asserts:
+  - .|map(select(.rune_address == "{{ addr_thor_fox }}"))|length == 0
+---
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "100000000"
+    asset: "rune"
+memo: "+:BTC.BTC:{{ addr_btc_fox }}"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/BTC.BTC/liquidity_providers
+asserts:
+  - .|map(select(.rune_address == "{{ addr_thor_fox }}"))|length == 1
+  - .[]|select(.rune_address == "{{ addr_thor_fox }}")|.asset_address == "{{ addr_btc_fox }}"
+  - .[]|select(.rune_address == "{{ addr_thor_fox }}")|.pending_rune|tonumber == 100000000
+---
+########################################################################################
+# An add liquidity naming an unpayable BTC affiliate address, which would become
+# the asset address of the affiliate's LP position, is rejected. The existing
+# pending RUNE is unchanged and no affiliate position is created.
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "100000000"
+    asset: "rune"
+memo: "+:BTC.BTC:{{ addr_btc_fox }}:tb1rsqsdv43tvudk96d84prp78qlpdfu5w7j4w3vl:100"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .|[..|select(.code?)]|length == 1
+  - ..|select(.code?).log|contains("affiliate address")
+  - ..|select(.code?).log|contains("cannot be paid")
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/BTC.BTC/liquidity_providers
+asserts:
+  - .[]|select(.rune_address == "{{ addr_thor_fox }}")|.pending_rune|tonumber == 100000000
+  - .|map(select(.asset_address == "tb1rsqsdv43tvudk96d84prp78qlpdfu5w7j4w3vl"))|length == 0

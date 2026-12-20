@@ -1,0 +1,307 @@
+########################################################################################
+# Halt<Chain>NewSwaps off: the same txs as chain-on.yaml with HaltETHNewSwaps unset.
+# The new swaps into and out of ETH are swapped and paid out instead of refunded,
+# alongside the streaming swap. Blocks are kept in step with chain-on.yaml.
+# Pair: chain-on.yaml sets the key before the new swaps arrive.
+########################################################################################
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-eth-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+########################################################################################
+# a streaming swap BTC -> ETH is queued first
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "5000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "=:ETH.ETH:{{ addr_eth_fox }}:0/2/3"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 2
+---
+type: check
+endpoint: http://localhost:1317/thorchain/swap/streaming/{{ observe_txid 1 }}
+asserts:
+  - .quantity == 3
+  - (.count // 0) == 1
+---
+########################################################################################
+# no halt: in step with chain-on.yaml's mimir block
+########################################################################################
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/mimir/key/HaltETHNewSwaps
+asserts:
+  - . == -1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/inbound_addresses
+asserts:
+  - length > 0 and all(.[]; .new_swaps_paused == false)
+  - all(.[]; .halted|not)
+---
+type: check
+endpoint: http://localhost:1317/thorchain/quote/swap
+params:
+  from_asset: BTC.BTC
+  to_asset: ETH.ETH
+  amount: 1000000
+  destination: {{ addr_eth_pig }}
+asserts:
+  - .expected_amount_out|tonumber > 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/quote/swap
+params:
+  from_asset: ETH.ETH
+  to_asset: BTC.BTC
+  amount: 10000000
+  destination: {{ addr_btc_pig }}
+asserts:
+  - .expected_amount_out|tonumber > 0
+---
+########################################################################################
+# new swaps into ETH (BTC -> ETH) and out of ETH (ETH -> BTC) are swapped
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 2 }}"
+      chain: BTC
+      from_address: {{ addr_btc_pig }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "1000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "=:ETH.ETH:{{ addr_eth_pig }}"
+    block_height: 2
+    finalise_height: 2
+    observed_pub_key: {{ pubkey_dog }}
+  - tx:
+      id: "{{ observe_txid 3 }}"
+      chain: ETH
+      from_address: {{ addr_eth_pig }}
+      to_address: {{ addr_eth_dog }}
+      coins:
+        - amount: "10000000"
+          asset: "ETH.ETH"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "ETH.ETH"
+      memo: "=:BTC.BTC:{{ addr_btc_pig }}"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 2
+  - '[.[]|select(.in_hash == "{{ observe_txid 2 }}")][0].to_address == "{{ addr_eth_pig }}"'
+  - '[.[]|select(.in_hash == "{{ observe_txid 2 }}")][0].coin.asset == "ETH.ETH"'
+  - '[.[]|select(.in_hash == "{{ observe_txid 2 }}")][0].coin.amount == "${OUT_ETH_SWAP=8200545}"'
+  - '[.[]|select(.in_hash == "{{ observe_txid 2 }}")][0].original_memo == "OUT:{{ observe_txid 2 }}"'
+  - '[.[]|select(.in_hash == "{{ observe_txid 3 }}")][0].to_address == "{{ addr_btc_pig }}"'
+  - '[.[]|select(.in_hash == "{{ observe_txid 3 }}")][0].coin.asset == "BTC.BTC"'
+  - '[.[]|select(.in_hash == "{{ observe_txid 3 }}")][0].coin.amount == "${OUT_BTC_SWAP=1081835}"'
+  - '[.[]|select(.in_hash == "{{ observe_txid 3 }}")][0].original_memo == "OUT:{{ observe_txid 3 }}"'
+---
+type: check
+endpoint: http://localhost:1317/thorchain/tx/status/{{ observe_txid 2 }}
+asserts:
+  - .planned_out_txs|length == 1
+  - .planned_out_txs[0].refund == false
+---
+########################################################################################
+# the streaming swap streams and pays out as in chain-on.yaml
+########################################################################################
+type: check
+endpoint: http://localhost:1317/thorchain/swap/streaming/{{ observe_txid 1 }}
+asserts:
+  - (.count // 0) > 1
+---
+type: create-blocks
+count: 6
+---
+type: check
+endpoint: http://localhost:1317/thorchain/swaps/streaming
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/swap
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 3
+  - '[.[]|select(.in_hash == "{{ observe_txid 1 }}")][0].to_address == "{{ addr_eth_fox }}"'
+  - '[.[]|select(.in_hash == "{{ observe_txid 1 }}")][0].coin.asset == "ETH.ETH"'
+  - '[.[]|select(.in_hash == "{{ observe_txid 1 }}")][0].coin.amount == "${OUT_ETH_STREAM=43528100}"'
+---
+type: tx-observed-out
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 101 }}"
+      chain: ETH
+      from_address: {{ addr_eth_dog }}
+      to_address: {{ addr_eth_fox }}
+      coins:
+        - amount: "${OUT_ETH_STREAM}"
+          asset: "ETH.ETH"
+          decimals: 8
+      gas:
+        - amount: "960000"
+          asset: "ETH.ETH"
+      memo: "OUT:{{ observe_txid 1 }}"
+    block_height: 2
+    finalise_height: 2
+    observed_pub_key: {{ pubkey_dog }}
+  - tx:
+      id: "{{ observe_txid 102 }}"
+      chain: ETH
+      from_address: {{ addr_eth_dog }}
+      to_address: {{ addr_eth_pig }}
+      coins:
+        - amount: "${OUT_ETH_SWAP}"
+          asset: "ETH.ETH"
+          decimals: 8
+      gas:
+        - amount: "960000"
+          asset: "ETH.ETH"
+      memo: "OUT:{{ observe_txid 2 }}"
+    block_height: 3
+    finalise_height: 3
+    observed_pub_key: {{ pubkey_dog }}
+  - tx:
+      id: "{{ observe_txid 103 }}"
+      chain: BTC
+      from_address: {{ addr_btc_dog }}
+      to_address: {{ addr_btc_pig }}
+      coins:
+        - amount: "${OUT_BTC_SWAP}"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10500"
+          asset: "BTC.BTC"
+      memo: "OUT:{{ observe_txid 3 }}"
+    block_height: 3
+    finalise_height: 3
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+########################################################################################
+# a later swap is accepted as in chain-on.yaml (in step with its unhalt vote)
+########################################################################################
+type: create-blocks
+count: 1
+---
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 4 }}"
+      chain: BTC
+      from_address: {{ addr_btc_pig }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "1000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "=:ETH.ETH:{{ addr_eth_pig }}"
+    block_height: 4
+    finalise_height: 4
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 1
+  - .[0].in_hash == "{{ observe_txid 4 }}"
+  - .[0].to_address == "{{ addr_eth_pig }}"
+  - .[0].coin.asset == "ETH.ETH"
+  - .[0].coin.amount == "${OUT_ETH_AFTER=7377676}"
+---
+type: tx-observed-out
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 104 }}"
+      chain: ETH
+      from_address: {{ addr_eth_dog }}
+      to_address: {{ addr_eth_pig }}
+      coins:
+        - amount: "${OUT_ETH_AFTER}"
+          asset: "ETH.ETH"
+          decimals: 8
+      gas:
+        - amount: "960000"
+          asset: "ETH.ETH"
+      memo: "OUT:{{ observe_txid 4 }}"
+    block_height: 4
+    finalise_height: 4
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/invariant/asgard
+asserts:
+  - .broken == false
+---
+type: check
+endpoint: http://localhost:1317/thorchain/invariant/streaming_swaps
+asserts:
+  - .broken == false

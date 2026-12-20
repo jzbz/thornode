@@ -1,0 +1,114 @@
+########################################################################################
+# Divergent-node overlay for the mocknet cluster
+#
+# Perturbs the local state and environment of ONE validator, cat (bifrost-cat), and
+# leaves dog, fox, pig and frog at the default. Validators whose local views
+# disagree caused ~15% of mainnet incidents (solvency, signing and fee-report
+# splits) that a cluster of identical nodes cannot show. The simulation stage
+# `divergence` asserts the network still converges.
+#
+#   make test-simulation-cluster-divergence
+#
+# The cluster otherwise shares one daemon per chain across all bifrosts, so a
+# per-node daemon policy needs its own daemon:
+#
+#   bitcoin-cat   BTC daemon for bifrost-cat only, peered with `bitcoin`, with the
+#                 Bitcoin Core 29.1+ relay fee (100 sat/kvB) against the shared
+#                 26.2 daemon's 1000 (bb5f627fa4, !5254). Its own mempool and
+#                 UTXO view also differ from the peers' (!5136).
+#   litecoin-cat  LTC daemon for bifrost-cat only, peered with `litecoin`, with a
+#                 10x stricter relay fee. LTC's fee floor still follows the
+#                 daemon's relay fee. Set DIVERGENCE_LTC_MINRELAYTXFEE= (empty) to
+#                 keep the default policy and only separate the mempool.
+#                 Mocknet LTC outbounds pay 78k-210k sats, far above a 10000-sat
+#                 floor, so this default does not move the fee; set 0.003
+#                 (300000 sats) to make the floor change the transaction, as a
+#                 10x relay-fee gap would against mainnet's few-hundred-sat fees.
+#
+# and bifrost-cat's BASE token whitelist lacks the simulation TKN token, so its
+# token-metadata store never learns a token its peers know, as after a rolling
+# whitelist upgrade or a different discovery history (!4800).
+#
+# All five bifrosts check BASE solvency every 10 blocks (30s at mocknet's 3s
+# BASE block time) instead of default.yaml's 100 (5 min), so the stage's window
+# holds enough BASE report heights to tell a persistent disagreement from a
+# couple of racing reports. That cadence is the only setting the peers get: a
+# different cadence on cat alone would make its reports lone by construction.
+#
+# Keep the host ports and the token in sync with
+# test/simulation/actors/features/divergent_node.go.
+########################################################################################
+
+services:
+  bitcoin-cat:
+    profiles:
+      - mocknet-cluster
+    user: root
+    image: registry.gitlab.com/thorchain/devops/node-launcher:bitcoin-daemon-26.2
+    restart: unless-stopped
+    depends_on:
+      - bitcoin
+    environment:
+      MINRELAYTXFEE: ${DIVERGENCE_BTC_MINRELAYTXFEE-0.000001}
+    ports:
+      - 18453:18443
+    # Not a miner: blocks come from `bitcoin` over P2P (regtest port 18444).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >-
+        exec bitcoind -regtest -txindex -printtoconsole
+        -rpcuser=thorchain -rpcpassword=password
+        -rpcallowip=0.0.0.0/0 -rpcbind=0.0.0.0
+        -deprecatedrpc=create_bdb -connect=bitcoin:18444
+        $${MINRELAYTXFEE:+-minrelaytxfee=$$MINRELAYTXFEE}
+
+  litecoin-cat:
+    profiles:
+      - mocknet-cluster
+    image: registry.gitlab.com/thorchain/devops/node-launcher:litecoin-daemon-0.21.4
+    restart: unless-stopped
+    depends_on:
+      - litecoin
+    environment:
+      MINRELAYTXFEE: ${DIVERGENCE_LTC_MINRELAYTXFEE-0.0001}
+    ports:
+      - 38453:38443
+    # Same MWEB deployment as `litecoin` (build/docker/mocknet/litecoin-entrypoint.sh),
+    # or the blocks it relays are invalid here. Regtest P2P port 19444.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >-
+        exec litecoind -regtest -rpcport=38443 -txindex -printtoconsole
+        -rpcuser=thorchain -rpcpassword=password
+        -rpcallowip=0.0.0.0/0 -rpcbind=0.0.0.0
+        -vbparams=mweb:9999999999:9999999999 -connect=litecoin:19444
+        $${MINRELAYTXFEE:+-minrelaytxfee=$$MINRELAYTXFEE}
+
+  bifrost-cat:
+    depends_on:
+      - bitcoin-cat
+      - litecoin-cat
+    environment:
+      BTC_HOST: bitcoin-cat:18443
+      LTC_HOST: litecoin-cat:38443
+      BIFROST_CHAINS_BASE_SOLVENCY_BLOCKS: "10"
+      # docker-compose.yml's list without 0x17aB05351fC94a1a67Bf3f56DdbB941aE6c63E25 (TKN).
+      BIFROST_CHAINS_BASE_BLOCK_SCANNER_WHITELIST_TOKENS: "0x52C84043CD9c865236f11d9Fc9F56aa003c1f922,0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913,0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf"
+
+  bifrost:
+    environment:
+      BIFROST_CHAINS_BASE_SOLVENCY_BLOCKS: "10"
+
+  bifrost-fox:
+    environment:
+      BIFROST_CHAINS_BASE_SOLVENCY_BLOCKS: "10"
+
+  bifrost-pig:
+    environment:
+      BIFROST_CHAINS_BASE_SOLVENCY_BLOCKS: "10"
+
+  bifrost-frog:
+    environment:
+      BIFROST_CHAINS_BASE_SOLVENCY_BLOCKS: "10"

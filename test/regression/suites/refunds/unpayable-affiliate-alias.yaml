@@ -1,0 +1,138 @@
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-eth-pool-state.yaml" }}
+---
+# A THORName whose BTC alias the signer cannot pay (a hash160 bech32-encoded
+# without the witness version). Registration now rejects such an alias, so it
+# is seeded in genesis, as one set before the check would be.
+type: state
+genesis:
+  app_state:
+    thorchain:
+      THORNames:
+        - name: unpay
+          owner: {{ addr_thor_cat }}
+          expire_block_height: "1000000"
+          preferred_asset: BTC.BTC
+          preferred_asset_outbound_fee_multiplier: "1"
+          aliases:
+            - chain: THOR
+              address: {{ addr_thor_cat }}
+            - chain: BTC
+              address: tb1rsqsdv43tvudk96d84prp78qlpdfu5w7j4w3vl
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/thorname/unpay
+asserts:
+  - .owner == "{{ addr_thor_cat }}"
+  - .preferred_asset == "BTC.BTC"
+  - .aliases|map(select(.chain == "BTC"))|.[0].address == "tb1rsqsdv43tvudk96d84prp78qlpdfu5w7j4w3vl"
+---
+type: tx-mimir
+key: EnableAdvSwapQueue
+value: 0
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+########################################################################################
+# An affiliate fee crosses the payout threshold, but the preferred-asset swap is
+# skipped: the RUNE stays in the collector, backed by the module balance, and no
+# payout is queued.
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: ETH
+      from_address: {{ addr_eth_fox }}
+      to_address: {{ addr_eth_dog }}
+      coins:
+        - amount: "100000000"
+          asset: "ETH.ETH"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "ETH.ETH"
+      memo: "=:THOR.RUNE:{{ addr_thor_fox }}::unpay:100"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/swap
+asserts:
+  - '[.[] | select(.tx.memo | startswith("THOR-PREFERRED-ASSET-"))] | length == 0'
+---
+type: check
+endpoint: http://localhost:1317/thorchain/thorname/unpay
+asserts:
+  - .affiliate_collector_rune|tonumber > 0
+  - .affiliate_collector_rune == "${HELD_RUNE=82645509}"
+---
+type: check
+endpoint: http://localhost:1317/thorchain/balance/module/affiliate_collector
+asserts:
+  - .coins[]|select(.denom == "rune")|.amount == "${HELD_RUNE}"
+---
+########################################################################################
+# The owner sets a payable alias. The next affiliate fee triggers one payout of
+# the whole accumulated balance to it, and the collector claim is cleared.
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_cat }}
+coins:
+  - amount: "0"
+    asset: "rune"
+memo: "~:unpay:BTC:{{ addr_btc_cat }}"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/thorname/unpay
+asserts:
+  - .aliases|map(select(.chain == "BTC"))|.[0].address == "{{ addr_btc_cat }}"
+---
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 2 }}"
+      chain: ETH
+      from_address: {{ addr_eth_fox }}
+      to_address: {{ addr_eth_dog }}
+      coins:
+        - amount: "100000000"
+          asset: "ETH.ETH"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "ETH.ETH"
+      memo: "=:THOR.RUNE:{{ addr_thor_fox }}::unpay:100"
+    block_height: 2
+    finalise_height: 2
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/swap
+asserts:
+  - '[.[] | select(.tx.memo == "THOR-PREFERRED-ASSET-unpay")] | length == 1'
+  - '[.[] | select(.tx.memo == "THOR-PREFERRED-ASSET-unpay")][0].destination == "{{ addr_btc_cat }}"'
+  - '[.[] | select(.tx.memo == "THOR-PREFERRED-ASSET-unpay")][0].tx.coins[0].amount|tonumber > (${HELD_RUNE})'
+---
+type: check
+endpoint: http://localhost:1317/thorchain/thorname/unpay
+asserts:
+  - .affiliate_collector_rune == "0"

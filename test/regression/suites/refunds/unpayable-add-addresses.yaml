@@ -1,0 +1,153 @@
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-mimir
+key: EnableAdvSwapQueue
+value: 0
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+########################################################################################
+# An asset-side add pairing with a THOR address that has a bech32m checksum is refunded.
+# No position is staged under a RUNE address nobody can sign for.
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: BTC
+      from_address: {{ addr_btc_pig }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "10000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "+:BTC.BTC:tthor1qyyq79says4nyw2qga892hrrdfchslux0vn9gd"
+    block_height: 4
+    finalise_height: 4
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - '[..|objects|select(.type? == "refund")]|length == 1'
+  - ..|objects|select(.type? == "refund")|.reason|contains("rune address")
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|map(select(.in_hash == "{{ observe_txid 1 }}"))|length == 1
+  - .[]|select(.in_hash == "{{ observe_txid 1 }}")|.to_address == "{{ addr_btc_pig }}"
+  - .[]|select(.in_hash == "{{ observe_txid 1 }}")|.original_memo == "REFUND:{{ observe_txid 1 }}"
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/BTC.BTC/liquidity_providers
+asserts:
+  - .|map(select(.asset_address == "{{ addr_btc_pig }}"))|length == 0
+---
+type: tx-mimir
+key: SaversStreamingSwapsInterval
+value: 1
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+########################################################################################
+# A savers position has only an asset address, so a paid affiliate with a THOR address
+# cannot get one. The streamed deposit is refunded in full before any sub-swap runs.
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 2 }}"
+      chain: BTC
+      from_address: {{ addr_btc_pig }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "10000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "+:BTC/BTC::{{ addr_thor_fish }}:1000"
+    block_height: 5
+    finalise_height: 5
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - '[..|objects|select(.type? == "refund")]|length == 1'
+  - ..|objects|select(.type? == "refund")|.reason|contains("affiliate address")
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|map(select(.in_hash == "{{ observe_txid 2 }}"))|length == 1
+  - .[]|select(.in_hash == "{{ observe_txid 2 }}")|.to_address == "{{ addr_btc_pig }}"
+  - .[]|select(.in_hash == "{{ observe_txid 2 }}")|.original_memo == "REFUND:{{ observe_txid 2 }}"
+---
+type: check
+endpoint: http://localhost:1317/thorchain/swaps/streaming
+asserts:
+  - .|length == 0
+---
+type: create-blocks
+count: 20
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/BTC.BTC/savers
+asserts:
+  - .|length == 0
+---
+########################################################################################
+# Control: with zero basis points the affiliate gets no position, and the streamed
+# deposit settles into a savers position for the depositor.
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 3 }}"
+      chain: BTC
+      from_address: {{ addr_btc_pig }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "10000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "+:BTC/BTC::{{ addr_thor_fish }}:0"
+    block_height: 30
+    finalise_height: 30
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 21
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/BTC.BTC/savers
+asserts:
+  - .|length == 1
+  - .[0].asset_address == "{{ addr_btc_pig }}"

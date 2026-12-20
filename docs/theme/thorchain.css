@@ -1,0 +1,1523 @@
+/* ==========================================================================
+   THORChain Developer Docs: mdBook theme
+   GitBook-style layout (sidebar, content, "On this page") built on the
+   THORChain design system. Written for mdBook 0.4.x with mdbook-admonish.
+   ========================================================================== */
+
+/* ---- 1. Design tokens (THORChain design system) ------------------------- */
+:root {
+  --yggdrasil: #33ff99;
+  --bifrost: #00ccff;
+  --midgard: #23dcc8;
+  --surtr: #ff4954;
+  --flash: #ff7a1f;
+  --link: #0969da;
+
+  --neutral-0: #ffffff;
+  --neutral-50: #fafafa;
+  --neutral-100: #f5f5f5;
+  --neutral-200: #ebebeb;
+  --neutral-300: #e0e0e0;
+  --neutral-500: #808080;
+  --neutral-600: #666666;
+  --neutral-700: #4d4d4d;
+  --neutral-800: #333333;
+  --neutral-900: #1a1a1a;
+  --neutral-1000: #000000;
+
+  --font-sans: Inter, system-ui, -apple-system, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono",
+    monospace;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 20px;
+  --radius-pill: 9999px;
+  --ease-site: cubic-bezier(0.65, 0, 0.35, 1);
+
+  /* Layout */
+  --tc-header-min: 99px; /* reserved header height: 30px padding + 68px Menu + 1px border */
+  --tc-header-height: var(
+    --tc-header-min
+  ); /* thorchain.js sets the measured height */
+  --tc-toc-width: 240px;
+
+  /* mdBook layout variables */
+  --sidebar-target-width: 290px;
+  --sidebar-width: min(var(--sidebar-target-width), 80vw);
+  --page-padding: 30px;
+  --content-max-width: 760px;
+  --menu-bar-height: 64px;
+  --mono-font: var(--font-mono);
+  --code-font-size: 0.875em;
+}
+
+/* Semantic colours, built on the neutral scale (flipped for dark below).
+   html:not(.js) (0,1,1) matches variables.css's OS-dark no-JS block and, coming later, wins it:
+   without JavaScript the pages and the toc.html sidebar frame are always Light. */
+.light,
+.rust,
+.coal,
+.navy,
+.ayu,
+html,
+html:not(.js) {
+  --bg: var(--neutral-0);
+  --fg: var(--neutral-600);
+  --sidebar-bg: var(--neutral-0);
+  --sidebar-fg: var(--neutral-700);
+  --sidebar-non-existant: var(--neutral-500);
+  --sidebar-active: var(--neutral-1000);
+  --sidebar-spacer: var(--neutral-200);
+  --scrollbar: var(--neutral-300);
+  --icons: var(--neutral-600);
+  --icons-hover: var(--neutral-1000);
+  --links: var(--neutral-1000);
+  --inline-code-color: var(--neutral-1000);
+  --theme-popup-bg: var(--neutral-0);
+  --theme-popup-border: var(--neutral-200);
+  --theme-hover: var(--neutral-100);
+  --quote-bg: var(--neutral-50);
+  --quote-border: var(--neutral-200);
+  --warning-border: var(--flash);
+  --table-border-color: var(--neutral-200);
+  --table-header-bg: var(--neutral-50);
+  --table-alternate-bg: var(--neutral-0);
+  --searchbar-border-color: var(--neutral-300);
+  --searchbar-bg: var(--neutral-100);
+  --searchbar-fg: var(--neutral-1000);
+  --searchbar-shadow-color: transparent;
+  --searchresults-header-fg: var(--neutral-600);
+  --searchresults-border-color: var(--neutral-200);
+  --searchresults-li-bg: var(--neutral-50);
+  --search-mark-bg: var(--yggdrasil);
+  --color-scheme: light;
+  color-scheme: light;
+}
+
+/* ---- 1b. Dark theme ----------------------------------------------------- */
+/* The picker's "Dark" is mdBook's coal slot (navy and ayu map here too), so
+   mdBook's dark code highlighting and mermaid-init.js's dark diagrams follow.
+   Flipping the neutral scale turns every component dark; accents stay. */
+html.coal,
+html.navy,
+html.ayu {
+  --neutral-0: #0d0d0d;
+  --neutral-50: #1a1a1a; /* official 900 */
+  --neutral-100: #262626;
+  --neutral-200: #333333; /* official 800 */
+  --neutral-300: #4d4d4d; /* official 700 */
+  --neutral-500: #808080; /* official 500 */
+  --neutral-600: #b3b3b3;
+  --neutral-700: #c2c2c2;
+  --neutral-800: #d9d9d9;
+  --neutral-900: #ebebeb;
+  --neutral-1000: #ffffff;
+  --link: #58a6ff;
+  --color-scheme: dark;
+  color-scheme: dark;
+}
+/* Black text on the bright accents, whatever the theme */
+html:is(.coal, .navy, .ayu) .tc-btn {
+  color: #000;
+  border-color: var(--yggdrasil);
+}
+html:is(.coal, .navy, .ayu) .tc-btn:hover,
+html:is(.coal, .navy, .ayu) .tc-btn:focus-visible {
+  background: var(--neutral-100);
+  color: var(--yggdrasil);
+}
+html:is(.coal, .navy, .ayu) .content a.tc-pager-card:hover,
+html:is(.coal, .navy, .ayu) .content a.tc-pager-card:focus-visible {
+  background: var(--neutral-100);
+  color: var(--yggdrasil);
+}
+html:is(.coal, .navy, .ayu) ul#searchresults span.teaser em {
+  color: #000;
+}
+html:is(.coal, .navy, .ayu) ::selection {
+  background: rgba(51, 255, 153, 0.35);
+  color: #fff;
+}
+/* Header wordmark is drawn black */
+html:is(.coal, .navy, .ayu) .tc-header-logo svg[fill="#000000"] {
+  fill: #fff;
+}
+/* Callouts: brighter icons and tints on dark */
+html:is(.coal, .navy, .ayu) .content .admonition {
+  --tc-adm-icon: var(--tc-adm);
+}
+html:is(.coal, .navy, .ayu)
+  .content
+  .admonition:is(
+    .admonish-note,
+    .admonish-info,
+    .admonish-todo,
+    .admonish-abstract,
+    .admonish-summary,
+    .admonish-tldr,
+    .admonish-question,
+    .admonish-help,
+    .admonish-faq,
+    .admonish-example,
+    .admonish-quote,
+    .admonish-cite
+  ) {
+  --tc-adm-bg: rgba(0, 204, 255, 0.1);
+}
+html:is(.coal, .navy, .ayu)
+  .content
+  .admonition:is(
+    .admonish-tip,
+    .admonish-hint,
+    .admonish-success,
+    .admonish-check,
+    .admonish-done
+  ) {
+  --tc-adm-bg: rgba(51, 255, 153, 0.09);
+}
+html:is(.coal, .navy, .ayu) .content .admonition:is(.admonish-important) {
+  --tc-adm-bg: rgba(35, 220, 200, 0.1);
+}
+html:is(.coal, .navy, .ayu)
+  .content
+  .admonition:is(.admonish-warning, .admonish-caution, .admonish-attention) {
+  --tc-adm-bg: rgba(255, 122, 31, 0.11);
+}
+html:is(.coal, .navy, .ayu)
+  .content
+  .admonition:is(
+    .admonish-danger,
+    .admonish-error,
+    .admonish-failure,
+    .admonish-fail,
+    .admonish-missing,
+    .admonish-bug
+  ) {
+  --tc-adm-bg: rgba(255, 73, 84, 0.11);
+}
+/* Diagrams and images drawn for a white page keep a light card behind them */
+html:is(.coal, .navy, .ayu) .content main img {
+  background: #fff;
+}
+html:is(.coal, .navy, .ayu) .sidebar {
+  box-shadow: none;
+}
+
+/* ---- 2. Base typography ------------------------------------------------- */
+html {
+  font-family: var(--font-sans);
+  font-weight: 500;
+  background: var(--neutral-0);
+}
+body {
+  font-size: 16px;
+  line-height: 1.7;
+  color: var(--neutral-600);
+  -webkit-font-smoothing: antialiased;
+}
+::selection {
+  background: rgba(51, 255, 153, 0.4);
+  color: var(--neutral-1000);
+}
+
+.content main {
+  font-size: 16px;
+}
+.content h1,
+.content h2,
+.content h3,
+.content h4,
+.content h5,
+.content h6 {
+  font-family: var(--font-sans);
+  font-weight: 500;
+  color: var(--neutral-1000);
+  letter-spacing: -0.01em;
+}
+.content h1 {
+  font-size: 34px;
+  line-height: 42px;
+  margin: 8px 0 20px;
+}
+.content h2 {
+  font-size: 26px;
+  line-height: 32px;
+  margin: 48px 0 16px;
+  padding-top: 8px;
+}
+.content h3 {
+  font-size: 20px;
+  line-height: 28px;
+  margin: 36px 0 12px;
+}
+.content h4 {
+  font-size: 18px;
+  line-height: 26px;
+  margin: 28px 0 10px;
+}
+.content h5,
+.content h6 {
+  font-size: 16px;
+  margin: 24px 0 8px;
+}
+.content h2:first-child,
+.content h3:first-child {
+  margin-top: 0;
+}
+/* Keep link targets and focused elements clear of the fixed header (replaces mdBook's :target margin) */
+html {
+  scroll-padding-top: calc(var(--tc-header-height) + 24px);
+}
+:target,
+.content :is(h1, h2, h3, h4, h5, h6) {
+  scroll-margin-top: 0;
+}
+.content .header:link,
+.content .header:visited {
+  color: var(--neutral-1000);
+  text-decoration: none;
+}
+.content .header:hover {
+  text-decoration: none;
+}
+.content .header:hover::after {
+  content: "#";
+  margin-left: 8px;
+  color: var(--neutral-500);
+  font-weight: 500;
+}
+
+.content p,
+.content li {
+  color: var(--neutral-600);
+}
+.content strong,
+.content b {
+  color: var(--neutral-1000);
+  font-weight: 600;
+}
+.content p {
+  margin: 0 0 16px;
+}
+.content ul,
+.content ol {
+  padding-left: 24px;
+  margin: 0 0 16px;
+}
+.content li {
+  margin: 4px 0;
+}
+.content li::marker {
+  color: var(--neutral-600);
+}
+.content hr {
+  border: 0;
+  border-top: 1px solid var(--neutral-200);
+  margin: 40px 0;
+}
+.content img {
+  max-width: 100%;
+  border-radius: var(--radius-md);
+}
+
+/* Links: blue (#0969DA), semibold, no underline (underline on hover) */
+.content main a:link,
+.content main a:visited {
+  color: var(--link);
+  font-weight: 600;
+  text-decoration: none;
+  transition: color 0.3s var(--ease-site);
+}
+.content main a:hover {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+.content main a code {
+  color: var(--link);
+}
+.content main :is(h1, h2, h3, h4, h5, h6) a.header,
+.content main :is(h1, h2, h3, h4, h5, h6) a.header:hover {
+  color: var(--neutral-1000);
+  font-weight: inherit;
+  text-decoration: none;
+}
+
+/* Inline code and code blocks */
+.content code {
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+}
+.content :not(pre) > code {
+  background: var(--neutral-100);
+  color: var(--neutral-1000);
+  border: 1px solid var(--neutral-200);
+  border-radius: var(--radius-sm);
+  padding: 0.12em 0.4em;
+  word-break: break-word;
+}
+.content pre {
+  position: relative;
+  margin: 0 0 20px;
+  border: 1px solid var(--neutral-200);
+  border-radius: var(--radius-md);
+  background: var(--neutral-50);
+  overflow: visible; /* no clip: the copy button's "Copied!" tooltip sits above the block */
+}
+/* raw diagram source (no JS, or before mermaid runs) stays inside its card */
+.content pre.mermaid {
+  overflow: hidden;
+}
+.content pre > code,
+.content pre > code.hljs {
+  display: block;
+  padding: 18px 20px;
+  /* the code box scrolls and clips itself inside the pre's border */
+  border-radius: calc(var(--radius-md) - 1px);
+  background: var(--neutral-50);
+  color: var(--neutral-900);
+  font-size: 13.5px;
+  line-height: 1.65;
+  overflow-x: auto;
+}
+.content pre > .buttons {
+  top: 10px;
+  right: 10px;
+  opacity: 0;
+  transition: opacity 0.3s var(--ease-site);
+}
+.content pre:hover > .buttons {
+  opacity: 1;
+}
+.content pre > .buttons button {
+  color: var(--neutral-600);
+  background: var(--neutral-0);
+  border: 1px solid var(--neutral-200);
+  border-radius: var(--radius-sm);
+  padding: 4px 6px;
+}
+.content pre > .buttons button:hover {
+  color: var(--neutral-1000);
+  border-color: var(--neutral-1000);
+}
+
+/* Tables */
+.table-wrapper {
+  margin: 0 0 20px;
+  border: 1px solid var(--neutral-200);
+  border-radius: var(--radius-md);
+  overflow-x: auto;
+}
+.content table {
+  margin: 0;
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  line-height: 1.55;
+}
+.content table thead {
+  background: var(--neutral-50);
+}
+.content table thead th {
+  color: var(--neutral-1000);
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
+.content table td,
+.content table th {
+  padding: 10px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--neutral-200);
+  vertical-align: top;
+}
+.content table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.content table tbody tr:nth-child(2n) {
+  background: transparent;
+}
+.content table td code {
+  white-space: nowrap;
+}
+
+/* Blockquotes */
+.content blockquote {
+  margin: 0 0 20px;
+  padding: 14px 20px;
+  background: var(--neutral-50);
+  border: 0;
+  border-left: 3px solid var(--neutral-1000);
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+  color: var(--neutral-700);
+}
+.content blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+/* ---- 3. Header ----------------------------------------------------------- */
+.tc-header {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 200;
+  height: var(--tc-header-min);
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 15px 30px;
+  background: var(--neutral-0);
+  border-bottom: 1px solid var(--neutral-200);
+}
+.tc-header-logo {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-decoration: none;
+  flex-shrink: 0;
+}
+.tc-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* Button: the green pill CTA */
+.tc-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 20px 24px;
+  border: 0.8px solid var(--neutral-1000);
+  border-radius: var(--radius-pill);
+  background: var(--yggdrasil);
+  color: var(--neutral-1000);
+  font: 500 16px/24px var(--font-sans);
+  text-decoration: none;
+  white-space: nowrap;
+  transition:
+    background 0.3s var(--ease-site),
+    color 0.3s var(--ease-site);
+}
+.tc-btn-icon {
+  display: inline-flex;
+  width: 17px;
+  height: 17px;
+  border: 0.8px solid currentColor;
+  border-radius: var(--radius-pill);
+  box-sizing: border-box;
+  align-items: center;
+  justify-content: center;
+}
+.tc-btn-icon svg {
+  fill: currentColor;
+}
+/* stays this colour after a visit; its own rule, so the @media sizes on .tc-btn still win */
+.tc-btn:is(:link, :visited) {
+  color: var(--neutral-1000);
+}
+.tc-btn:hover,
+.tc-btn:focus-visible {
+  background: var(--neutral-1000);
+  color: var(--yggdrasil);
+}
+.tc-btn:focus-visible {
+  outline: 2px solid var(--neutral-1000);
+  outline-offset: 3px;
+}
+
+/* Menu: the black round button (toggles the docs sidebar) */
+.tc-menu {
+  position: relative;
+  display: block;
+  width: 68px;
+  height: 68px;
+  border-radius: var(--radius-pill);
+  border: 0;
+  padding: 0;
+  background: var(--neutral-1000);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.3s var(--ease-site);
+}
+.tc-menu:hover {
+  background: var(--neutral-800);
+}
+.tc-menu:focus-visible {
+  outline: 2px solid var(--neutral-1000);
+  outline-offset: 3px;
+}
+/* Without JavaScript the button can't open the sidebar; a label for the checkbox (noscript) replaces it */
+html:not(.js) button.tc-menu {
+  display: none;
+}
+/* Search, the light / dark switch and the page contents list need JavaScript */
+html:not(.js) #search-wrapper,
+html:not(.js) .tc-search-launcher,
+html:not(.js) .tc-theme-switch,
+html:not(.js) .tc-pagetoc-title {
+  display: none !important;
+}
+.tc-menu span {
+  position: absolute;
+  left: 23px;
+  width: 22px;
+  height: 3px;
+  background: var(--neutral-0);
+  border-radius: var(--radius-pill);
+  transition:
+    transform 0.3s var(--ease-site),
+    top 0.3s var(--ease-site);
+}
+.tc-menu span:first-child {
+  top: 28px;
+}
+.tc-menu span:last-child {
+  top: 38px;
+}
+/* Forced colours (Windows High Contrast) drop backgrounds: outline the button (inset, so no layout shift;
+   :focus-visible's offset outline still moves it out) and draw the bars in the button text colour */
+@media (forced-colors: active) {
+  .tc-menu {
+    outline: 2px solid ButtonText;
+    outline-offset: -2px;
+    background-color: ButtonFace;
+  }
+  .tc-menu span {
+    forced-color-adjust: none;
+    background-color: ButtonText;
+  }
+}
+
+/* ---- 4. Sidebar ---------------------------------------------------------- */
+.sidebar {
+  top: var(--tc-header-height);
+  background: var(--neutral-0);
+  border-right: 1px solid var(--neutral-200);
+  font-size: 14px;
+  z-index: 150;
+}
+.sidebar .sidebar-scrollbox {
+  padding: 20px 12px 40px 16px;
+}
+.sidebar-resize-handle .sidebar-resize-indicator {
+  display: none;
+}
+
+.chapter {
+  line-height: 20px;
+}
+.chapter li {
+  color: var(--sidebar-fg);
+  margin: 0;
+}
+.chapter li.chapter-item {
+  display: flex;
+  align-items: flex-start;
+  line-height: 20px;
+  margin: 1px 0 0;
+}
+.chapter li a {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: block;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  color: var(--neutral-700);
+  text-decoration: none;
+  transition:
+    background 0.2s var(--ease-site),
+    color 0.2s var(--ease-site);
+}
+.chapter li a:hover {
+  background: var(--neutral-100);
+  color: var(--neutral-1000);
+  text-decoration: none;
+}
+.chapter li a.active {
+  background: var(--neutral-100);
+  color: var(--neutral-1000);
+  font-weight: 600;
+  box-shadow: inset 3px 0 0 var(--yggdrasil);
+}
+/* Fold arrow: right end of its row; points right when closed, down when open */
+.chapter li > a.toggle {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 34px;
+  margin: 0 0 0 2px;
+  padding: 0;
+  opacity: 1;
+  color: var(--neutral-500);
+}
+.chapter li > a.toggle:hover {
+  background: var(--neutral-100);
+  color: var(--neutral-1000);
+}
+.chapter li > a.toggle div {
+  font-size: 9px;
+  line-height: 1;
+  transition: transform 0.2s var(--ease-site);
+}
+.chapter li.expanded > a.toggle div {
+  transform: rotate(90deg);
+}
+
+/* Top-level chapters read as section starters */
+.chapter > li.chapter-item > a:first-child {
+  color: var(--neutral-1000);
+}
+.chapter li > ol.section {
+  margin: 2px 0 8px 14px;
+  padding-left: 8px;
+  border-left: 1px solid var(--neutral-200);
+  line-height: 20px;
+}
+.chapter li.part-title {
+  margin: 24px 0 6px;
+  padding: 0 10px;
+  color: var(--neutral-600);
+  font-size: 12px;
+  line-height: 16px;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+}
+.chapter li.spacer {
+  margin: 12px 0;
+  height: 1px;
+  background: var(--neutral-200);
+}
+
+/* ---- 5. Page chrome: toolbar, search ------------------------------------- */
+.page-wrapper {
+  padding-top: var(--tc-header-height);
+  background: var(--neutral-0);
+}
+.page {
+  margin-block-start: 0;
+  padding: 0;
+}
+/* The toolbar (search bar and icons) sits in the fixed header, between the logo and Launch App.
+   book.js still moves #menu-bar on scroll, so its position and top are pinned here. */
+#menu-bar,
+#menu-bar.sticky,
+#menu-bar.bordered,
+html.sidebar-visible #menu-bar {
+  position: static !important;
+  top: auto !important;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 12px;
+  height: auto;
+  min-height: 0;
+  min-width: 0;
+  max-width: 880px;
+  border: 0;
+  background: transparent;
+  margin: 0 auto;
+  padding: 0;
+  box-sizing: border-box;
+}
+.menu-bar .menu-title {
+  display: none;
+}
+/* Sidebar toggle (the header Menu button does it) and paintbrush menu (the sun / moon switch does it) are hidden */
+#menu-bar .left-buttons {
+  display: none !important;
+}
+#menu-bar .right-buttons {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+}
+#menu-bar .right-buttons a,
+.tc-theme-switch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--neutral-600);
+  font-size: 19px;
+  cursor: pointer;
+  transition:
+    background 0.2s var(--ease-site),
+    color 0.2s var(--ease-site);
+}
+#menu-bar .right-buttons a:hover,
+.tc-theme-switch:hover,
+#menu-bar .right-buttons a:focus-visible,
+.tc-theme-switch:focus-visible {
+  background: var(--neutral-100);
+  color: var(--neutral-1000);
+}
+#menu-bar .right-buttons a i {
+  color: inherit;
+}
+.tc-theme-switch .tc-icon-light {
+  display: none;
+}
+html:is(.coal, .navy, .ayu) .tc-theme-switch .tc-icon-light {
+  display: inline;
+}
+html:is(.coal, .navy, .ayu) .tc-theme-switch .tc-icon-dark {
+  display: none;
+}
+
+/* Search is stock mdBook: searcher.js shows and hides #search-wrapper with .hidden (general.css).
+   While it is hidden, the launcher button takes its place in the toolbar and looks like the bar;
+   while it is open, the launcher is hidden and the real bar sits in the same slot, same size. */
+#search-wrapper,
+.tc-search-launcher {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+#search-wrapper {
+  position: relative;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+}
+#search-wrapper:not(.hidden) ~ .tc-search-launcher {
+  display: none;
+}
+#searchbar-outer {
+  max-width: none;
+  margin: 0;
+  padding: 0;
+}
+.tc-search-launcher {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: start;
+  cursor: text;
+}
+#searchbar,
+.tc-search-launcher {
+  width: 100%;
+  box-sizing: border-box;
+  height: 48px;
+  margin: 0;
+  padding: 0 20px 0 48px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round'%3E%3Ccircle cx='10.5' cy='10.5' r='6.5'/%3E%3Cpath d='M15.5 15.5 21 21'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: 18px center;
+  border: 1px solid var(--neutral-500);
+  border-radius: var(--radius-lg);
+  background-color: var(--neutral-100);
+  color: var(--neutral-1000);
+  font: 500 16px/24px var(--font-sans);
+  box-shadow: none;
+}
+#searchbar::placeholder {
+  color: var(--neutral-600);
+  opacity: 1;
+}
+.tc-search-launcher {
+  color: var(--neutral-600); /* the bar's placeholder */
+}
+#searchbar:focus,
+.tc-search-launcher:focus-visible {
+  border-color: var(--neutral-1000);
+  box-shadow: 0 0 0 1px var(--neutral-1000);
+  outline: none;
+}
+/* Room for the close button; also while the index loads (chrome.css's .searching rule) */
+#searchbar,
+#searchbar-outer.searching #searchbar {
+  padding-right: 52px;
+}
+/* mdBook's search toggle, shown only inside the open bar, closes search (searcher.js).
+   Two ids to beat chrome.css's #menu-bar .icon-button (position: relative, padding) */
+#search-wrapper #search-toggle {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  bottom: 4px;
+  width: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--neutral-600);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+#search-wrapper #search-toggle:hover,
+#search-wrapper #search-toggle:focus-visible {
+  background: var(--neutral-200);
+  color: var(--neutral-1000);
+  outline: none;
+}
+#search-wrapper #search-toggle i {
+  padding: 0;
+  line-height: 1;
+  color: inherit;
+}
+.searchresults-header {
+  color: var(--neutral-600);
+  font-weight: 500;
+  padding: 16px 0 8px;
+}
+ul#searchresults li,
+ul#searchresults li a,
+ul#searchresults span.teaser {
+  overflow-wrap: anywhere; /* results sit outside main, so long URLs and identifiers would spill out */
+}
+ul#searchresults li {
+  margin: 0 0 8px;
+  padding: 14px 18px;
+  border: 1px solid var(--neutral-200);
+  border-radius: var(--radius-md);
+  background: var(--neutral-0);
+}
+ul#searchresults li.focus {
+  background: var(--neutral-50);
+  border-color: var(--neutral-1000);
+}
+ul#searchresults li a {
+  color: var(--neutral-1000);
+  font-weight: 600;
+}
+ul#searchresults span.teaser {
+  margin-inline-start: 0;
+  color: var(--neutral-600);
+  font-size: 14px;
+}
+ul#searchresults span.teaser em {
+  background: var(--search-mark-bg);
+  font-style: normal;
+  color: var(--neutral-1000);
+}
+mark {
+  background: var(--search-mark-bg);
+  color: #000;
+  border-radius: 3px;
+}
+/* searcher.js marks hits all over #content: keep them out of "On this page" and the pager cards */
+.content .tc-pagetoc mark,
+.content .tc-pager mark {
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  cursor: inherit;
+}
+
+/* Results open as a dropdown under the search bar */
+.searchresults-outer,
+#searchresults-outer {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  z-index: 210;
+  max-width: none;
+  max-height: calc(100vh - var(--tc-header-height) - 32px);
+  max-height: calc(
+    100dvh - var(--tc-header-height) - 32px
+  ); /* excludes mobile browser bars */
+  margin: 0;
+  padding: 0 16px;
+  overflow-x: hidden; /* backstop: results wrap (above), the dropdown never scrolls sideways */
+  overflow-y: auto;
+  box-sizing: border-box;
+  background: var(--neutral-0);
+  border: 1px solid var(--neutral-300);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.16);
+}
+ul#searchresults li:last-child {
+  margin-bottom: 0;
+}
+ul#searchresults {
+  margin: 0 0 16px;
+  padding: 0;
+}
+.content :target::before,
+.content .header:target::before {
+  content: none !important;
+  display: none !important;
+}
+
+/* ---- 6. Content + "On this page" column ---------------------------------- */
+.content {
+  padding: 0 var(--page-padding);
+  overflow-y: visible; /* no scroll container here, or the sticky "On this page" column stops sticking */
+  container: tc-content / inline-size;
+}
+/* So wide display maths scrolls inside its own box instead of running into #body-container's clip.
+   overflow-y: hidden stops a vertical scrollbar; the 4px padding keeps glyph overshoot clear of that clip,
+   and the margin drops by the same 4px so the spacing stays KaTeX's 1em. */
+.content .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-block: 4px;
+  margin-block: calc(1em - 4px);
+}
+.tc-layout {
+  display: flex;
+  gap: 60px;
+  justify-content: center;
+  max-width: calc(var(--content-max-width) + var(--tc-toc-width) + 60px);
+  margin: 0 auto;
+}
+.content main {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: var(--content-max-width);
+  margin: 0;
+  padding: 24px 0 24px;
+}
+.tc-pagetoc {
+  flex: 0 0 var(--tc-toc-width);
+  display: none;
+}
+.tc-pagetoc-inner {
+  position: sticky;
+  top: calc(var(--tc-header-height) + 24px);
+  max-height: calc(100vh - var(--tc-header-height) - 48px);
+  overflow-y: auto;
+  padding: 24px 0;
+}
+.tc-pagetoc-title {
+  margin: 0 0 12px;
+  color: var(--neutral-600);
+  font-size: 12px;
+  line-height: 16px;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+}
+.tc-pagetoc-nav {
+  border-left: 1px solid var(--neutral-200);
+}
+.content .tc-pagetoc a,
+.content .tc-pagetoc a:link,
+.content .tc-pagetoc a:visited {
+  text-decoration: none;
+}
+.tc-pagetoc-nav a {
+  display: block;
+  margin-left: -1px;
+  padding: 5px 0 5px 14px;
+  border-left: 2px solid transparent;
+  font-size: 13.5px;
+  line-height: 19px;
+  text-decoration: none;
+  transition:
+    color 0.2s var(--ease-site),
+    border-color 0.2s var(--ease-site);
+}
+.tc-pagetoc-nav a.tc-h3 {
+  padding-left: 28px;
+  font-size: 13px;
+}
+.content .tc-pagetoc-nav a:is(:link, :visited) {
+  color: var(--neutral-600);
+}
+.content .tc-pagetoc-nav a:is(:link, :visited):is(:hover, .active) {
+  color: var(--neutral-1000);
+}
+.tc-pagetoc-nav a.active {
+  border-left-color: var(--yggdrasil);
+}
+.tc-pagetoc-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 24px;
+  font-size: 13.5px;
+  text-decoration: none;
+}
+.content a.tc-pagetoc-edit:is(:link, :visited) {
+  color: var(--neutral-600);
+}
+.content a.tc-pagetoc-edit:is(:link, :visited):hover {
+  color: var(--neutral-1000);
+}
+.tc-pagetoc.is-empty .tc-pagetoc-title,
+.tc-pagetoc.is-empty .tc-pagetoc-nav {
+  display: none;
+}
+
+@media (min-width: 1280px) {
+  .tc-pagetoc {
+    display: block;
+  }
+}
+/* Only while the text column keeps its full width (760 + 60 gap + 240): with the sidebar open
+   (or dragged wider) on a narrower window, the column would be squeezed, so the list goes */
+@container tc-content (max-width: 1059.98px) {
+  .tc-pagetoc {
+    display: none;
+  }
+}
+
+/* ---- 7. Previous / Next cards --------------------------------------------- */
+.nav-wide-wrapper {
+  display: none;
+}
+.tc-pager,
+.nav-wrapper.tc-pager,
+#sidebar-toggle-anchor:checked ~ .page-wrapper .nav-wrapper.tc-pager {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  max-width: var(--content-max-width);
+  margin: 48px auto 80px;
+  padding-top: 32px;
+  border-top: 1px solid var(--neutral-200);
+}
+@media (min-width: 1280px) {
+  /* line the cards up with the text column, not the whole content box (only while "On this page" shows) */
+  @container tc-content (min-width: 1060px) {
+    .tc-pager,
+    .nav-wrapper.tc-pager,
+    #sidebar-toggle-anchor:checked ~ .page-wrapper .nav-wrapper.tc-pager {
+      margin-left: max(
+        0px,
+        calc((100% - var(--content-max-width) - var(--tc-toc-width) - 60px) / 2)
+      );
+      max-width: min(
+        var(--content-max-width),
+        calc(100% - var(--tc-toc-width) - 60px)
+      );
+    }
+  }
+}
+/* No previous or next page (404): no empty bordered strip */
+.nav-wrapper.tc-pager:not(:has(.tc-pager-card)) {
+  display: none !important;
+}
+/* Previous / Next: the thorchain.org CTA button (white variant).
+   White pill with a 0.8px black outline and the arrow-in-circle icon;
+   on hover and keyboard focus it turns black with green text over 0.3s. */
+.tc-pager-card {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 28px;
+  border: 0.8px solid var(--neutral-1000);
+  border-radius: var(--radius-pill);
+  background: var(--neutral-0);
+  color: var(--neutral-1000);
+  text-decoration: none !important;
+  transition:
+    background 0.3s var(--ease-site),
+    color 0.3s var(--ease-site);
+}
+.content a.tc-pager-card:link,
+.content a.tc-pager-card:visited {
+  color: var(--neutral-1000);
+}
+.tc-pager-card.previous {
+  grid-column: 1;
+}
+.tc-pager-card.next {
+  grid-column: 2;
+  justify-content: flex-end;
+  text-align: right;
+}
+.tc-pager-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.tc-pager-label {
+  color: inherit;
+  opacity: 0.65;
+  font-size: 12px;
+  line-height: 16px;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+}
+.tc-pager-title {
+  color: inherit;
+  font-size: 16px;
+  line-height: 24px;
+}
+.tc-pager-icon {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+}
+.tc-pager-icon svg {
+  transition: none;
+}
+.tc-pager-card.next .tc-pager-icon svg {
+  transform: rotate(45deg);
+} /* points right */
+.tc-pager-card.previous .tc-pager-icon svg {
+  transform: rotate(-135deg);
+} /* points left */
+.content a.tc-pager-card:hover,
+.content a.tc-pager-card:focus-visible {
+  background: var(--neutral-1000);
+  color: var(--yggdrasil);
+}
+.tc-pager-card:focus-visible {
+  outline: 2px solid var(--neutral-1000);
+  outline-offset: 3px;
+}
+
+/* ---- 8. Callouts (mdbook-admonish "```admonish info" blocks) ------------ */
+.content .admonition {
+  margin: 0 0 20px;
+  padding: 12px 16px;
+  border: 1px solid var(--neutral-200);
+  border-left: 4px solid var(--tc-adm, var(--midgard));
+  border-radius: var(--radius-md);
+  background: var(--tc-adm-bg, var(--neutral-50));
+  box-shadow: none;
+  color: var(--neutral-700);
+  font-size: 15px;
+}
+.content .admonition p {
+  color: var(--neutral-700);
+}
+.content .admonition > :last-child,
+.content .admonition > div:last-child > :last-child {
+  margin-bottom: 0;
+}
+.content .admonition > .admonition-title {
+  min-height: 0;
+  margin: 0 0 6px;
+  padding: 0 0 0 28px;
+  background: transparent;
+  color: var(--neutral-1000);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+}
+.content .admonition > .admonition-title p {
+  color: var(--neutral-1000);
+}
+.content .admonition > .admonition-title::before {
+  top: 1px;
+  inset-inline-start: 0;
+  width: 18px;
+  height: 18px;
+  background-color: var(--tc-adm-icon, var(--neutral-1000));
+}
+.content .admonition > .admonition-title .admonition-anchor-link {
+  display: none;
+}
+
+.content
+  .admonition:is(
+    .admonish-note,
+    .admonish-info,
+    .admonish-todo,
+    .admonish-abstract,
+    .admonish-summary,
+    .admonish-tldr,
+    .admonish-question,
+    .admonish-help,
+    .admonish-faq,
+    .admonish-example,
+    .admonish-quote,
+    .admonish-cite
+  ) {
+  --tc-adm: var(--bifrost);
+  --tc-adm-bg: rgba(0, 204, 255, 0.07);
+  --tc-adm-icon: #007a99;
+}
+.content
+  .admonition:is(
+    .admonish-tip,
+    .admonish-hint,
+    .admonish-success,
+    .admonish-check,
+    .admonish-done
+  ) {
+  --tc-adm: var(--yggdrasil);
+  --tc-adm-bg: rgba(51, 255, 153, 0.09);
+  --tc-adm-icon: #11914f;
+}
+.content .admonition:is(.admonish-important) {
+  --tc-adm: var(--midgard);
+  --tc-adm-bg: rgba(35, 220, 200, 0.08);
+  --tc-adm-icon: #0e8f82;
+}
+.content
+  .admonition:is(.admonish-warning, .admonish-caution, .admonish-attention) {
+  --tc-adm: var(--flash);
+  --tc-adm-bg: rgba(255, 122, 31, 0.08);
+  --tc-adm-icon: #b34d06;
+}
+.content
+  .admonition:is(
+    .admonish-danger,
+    .admonish-error,
+    .admonish-failure,
+    .admonish-fail,
+    .admonish-missing,
+    .admonish-bug
+  ) {
+  --tc-adm: var(--surtr);
+  --tc-adm-bg: rgba(255, 73, 84, 0.07);
+  --tc-adm-icon: #c4141f;
+}
+
+/* ---- 8b. Mermaid diagrams: centred, shrink to fit the column ----------- */
+.content .mermaid {
+  display: flex;
+  justify-content: center;
+  margin: 0 0 20px;
+}
+.content .mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+/* labels are <p>: let mermaid colour them, not the body-text rule */
+.content .mermaid p {
+  color: inherit;
+}
+/* mermaid's dark edge labels are #ccc on #585858 (4.43:1); its own #id span rule needs !important to beat */
+html:is(.coal, .navy, .ayu) .content .mermaid span.edgeLabel {
+  color: #ebebeb !important;
+}
+
+/* ---- 9. Footer ------------------------------------------------------------ */
+.tc-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px 32px;
+  margin-top: 40px;
+  padding: 28px 30px;
+  background: #0d0d0d;
+  border-top: 1px solid #333333;
+  color: #e0e0e0;
+  font: 500 14px/20px var(--font-sans);
+}
+.tc-footer-logo,
+a.tc-footer-logo:is(:link, :visited) {
+  display: flex;
+  color: #fff; /* beats chrome.css a:visited (var(--links)), or the wordmark goes black after a visit */
+}
+.tc-footer-logo svg {
+  display: block;
+  width: 145px;
+  height: 16px;
+  fill: currentColor;
+}
+.tc-footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+}
+.tc-footer-links a:link,
+.tc-footer-links a:visited {
+  color: #e0e0e0;
+  text-decoration: none;
+  transition: color 0.3s var(--ease-site);
+}
+.tc-footer-links a:hover,
+.tc-footer-links a:focus-visible {
+  color: var(--yggdrasil);
+}
+@media (max-width: 600px) {
+  .tc-footer {
+    padding: 24px 20px;
+  }
+}
+
+/* ---- 10. Small screens ---------------------------------------------------- */
+@media (max-width: 1079px) {
+  /* Two-row header: logo and buttons, then the search bar and icons */
+  :root {
+    --tc-header-min: 131px;
+  } /* 24px padding + 49.6px Launch App + 12px gap + 44px search + 1px border */
+  .tc-header {
+    flex-wrap: wrap;
+    row-gap: 12px;
+    padding: 12px 24px;
+    height: auto;
+    min-height: var(--tc-header-min);
+  }
+  .tc-header-logo {
+    margin-right: auto;
+  }
+  #menu-bar,
+  #menu-bar.sticky,
+  #menu-bar.bordered,
+  html.sidebar-visible #menu-bar {
+    order: 3;
+    flex: 1 0 100%;
+    max-width: none;
+  }
+  #searchbar,
+  .tc-search-launcher {
+    height: 44px;
+  }
+  .tc-btn {
+    padding: 12px 18px;
+    font-size: 15px;
+  }
+  .tc-menu {
+    width: 48px;
+    height: 48px;
+  }
+  .tc-menu span {
+    left: 14px;
+    width: 20px;
+  }
+  .tc-menu span:first-child {
+    top: 18px;
+  }
+  .tc-menu span:last-child {
+    top: 27px;
+  }
+  #sidebar-toggle-anchor:checked ~ .tc-header .tc-menu span:first-child,
+  #sidebar-toggle-anchor:checked ~ .tc-header .tc-menu span:last-child {
+    top: 22.5px;
+  }
+  .sidebar {
+    box-shadow: 0 20px 40px rgba(0, 0, 0, 0.12);
+  }
+  /* Menu button turns into a close (X) while the sidebar is open (the checkbox shows the sidebar, chrome.css) */
+  #sidebar-toggle-anchor:checked ~ .tc-header .tc-menu span:first-child {
+    transform: rotate(45deg);
+  }
+  #sidebar-toggle-anchor:checked ~ .tc-header .tc-menu span:last-child {
+    transform: rotate(-45deg);
+  }
+}
+@media (max-width: 760px) {
+  :root {
+    --tc-header-min: 121px;
+    --page-padding: 20px;
+  } /* 20px padding + 49.6px + 10px gap + 40px + 1px */
+  .tc-header {
+    padding: 10px 16px;
+    row-gap: 10px;
+  }
+  #searchbar,
+  .tc-search-launcher {
+    height: 40px;
+  }
+  .tc-btn {
+    padding: 12px 16px;
+    font-size: 14px;
+  }
+  .tc-header-logo svg:last-child {
+    width: 110px;
+    height: auto;
+  }
+  #menu-bar {
+    gap: 8px;
+  }
+  #menu-bar .right-buttons a {
+    display: none;
+  } /* keep only the light / dark switch */
+  .content h1 {
+    font-size: 28px;
+    line-height: 34px;
+  }
+  .content h2 {
+    font-size: 22px;
+    line-height: 28px;
+  }
+  .tc-pager,
+  .nav-wrapper.tc-pager,
+  #sidebar-toggle-anchor:checked ~ .page-wrapper .nav-wrapper.tc-pager {
+    grid-template-columns: 1fr;
+  }
+  .tc-pager-card.next {
+    grid-column: 1;
+  }
+}
+@media (max-width: 420px) {
+  /* Bolt only, so the logo, Launch App and Menu stay on one row */
+  .tc-header-logo svg:last-child {
+    display: none;
+  }
+}
+
+/* ---- 11. Print ------------------------------------------------------------ */
+@media print {
+  .tc-header,
+  .tc-footer,
+  .tc-pagetoc,
+  .tc-pager,
+  .menu-bar {
+    display: none !important;
+  }
+  .page-wrapper {
+    padding-top: 0;
+  }
+  html:is(.coal, .navy, .ayu) {
+    --neutral-0: #ffffff;
+    --neutral-50: #fafafa;
+    --neutral-100: #f5f5f5;
+    --neutral-200: #ebebeb;
+    --neutral-300: #e0e0e0;
+    --neutral-500: #808080;
+    --neutral-600: #666666;
+    --neutral-700: #4d4d4d;
+    --neutral-800: #333333;
+    --neutral-900: #1a1a1a;
+    --neutral-1000: #000000;
+    --link: #0969da;
+    --color-scheme: light;
+    color-scheme: light;
+  }
+  /* book.js keeps the dark highlight stylesheet for coal: print code in plain dark text */
+  html:is(.coal, .navy, .ayu)
+    .content
+    pre
+    code
+    :is([class^="hljs-"], [class*=" hljs-"]) {
+    color: inherit;
+  }
+  /* mermaid drew the diagram for a dark page: keep its dark card on paper */
+  html:is(.coal, .navy, .ayu) .content .mermaid {
+    background: #1a1a1a;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  /* callout icons: dark grey instead of the bright dark-mode accents */
+  html:is(.coal, .navy, .ayu) .content .admonition {
+    --tc-adm-icon: var(--neutral-700);
+  }
+}
+
+/* No native clear button: it empties the bar without a keyup, so searcher.js would keep the old
+   results and URL; and it would sit next to the close button */
+#searchbar::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+html:is(.coal, .navy, .ayu) #searchbar,
+html:is(.coal, .navy, .ayu) .tc-search-launcher {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round'%3E%3Ccircle cx='10.5' cy='10.5' r='6.5'/%3E%3Cpath d='M15.5 15.5 21 21'/%3E%3C/svg%3E");
+}

@@ -1,0 +1,153 @@
+########################################################################################
+## An XMR deposit has no known sender, so a refund can only go to the address its memo
+## names. Registering a reference memo rejects an address the signer cannot pay, which
+## a refund would otherwise ignore, so the depositor would not get it back.
+########################################################################################
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-xmr-split-vault-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-mimir
+key: EnableAdvSwapQueue
+value: 0
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-mimir
+key: MemolessTxnTTL
+value: 100
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+########################################################################################
+# Swap refund address: an integrated address, which the signer refuses
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "0"
+    asset: "rune"
+memo: "reference:XMR.XMR:=:BTC.BTC:{{ addr_btc_fox }}/4CdvgtrwKjggnkXTAXRu7peYZruMJNii9EHrneXZie344btcwjvbzMbDvRcXvC4h4667vpwhdQWwPivq8ZfVPsGJeEvzNowpChm17H3MqL"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .|[..|select(.code?)]|length == 1
+  - ..|select(.code?).log|contains("cannot be paid on XMR")
+---
+type: check
+endpoint: http://localhost:1317/thorchain/memo/XMR.XMR/00001
+status: 400
+asserts:
+  - .message|contains("reference memo not found for asset XMR.XMR and reference 00001")
+---
+########################################################################################
+# Swap refund address: a spend key that is not canonically encoded
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "0"
+    asset: "rune"
+memo: "reference:XMR.XMR:=:BTC.BTC:{{ addr_btc_fox }}/4Akp4HMyonNjpXCZedGfVQjpXCZedGfVQjpXCZedGfVQNJATbZzuSindcUVkeKFYbT19sFgLCSJu1HHnktyojwUR9jaYLrn"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .|[..|select(.code?)]|length == 1
+  - ..|select(.code?).log|contains("cannot be paid on XMR")
+---
+type: check
+endpoint: http://localhost:1317/thorchain/memo/XMR.XMR/00001
+status: 400
+asserts:
+  - .message|contains("reference memo not found for asset XMR.XMR and reference 00001")
+---
+########################################################################################
+# Add liquidity asset address: an integrated address
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "0"
+    asset: "rune"
+memo: "reference:XMR.XMR:+:XMR.XMR:{{ addr_thor_pig }}/4CdvgtrwKjggnkXTAXRu7peYZruMJNii9EHrneXZie344btcwjvbzMbDvRcXvC4h4667vpwhdQWwPivq8ZfVPsGJeEvzNowpChm17H3MqL"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .|[..|select(.code?)]|length == 1
+  - ..|select(.code?).log|contains("cannot be paid on XMR")
+---
+type: check
+endpoint: http://localhost:1317/thorchain/memo/XMR.XMR/00001
+status: 400
+asserts:
+  - .message|contains("reference memo not found for asset XMR.XMR and reference 00001")
+---
+########################################################################################
+# Control: a payable refund address registers as the first reference, and a deposit that
+# fails its price limit is refunded to it
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "0"
+    asset: "rune"
+memo: "reference:XMR.XMR:=:BTC.BTC:{{ addr_btc_fox }}/{{ addr_xmr_fox }}:100000000"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/memo/XMR.XMR/00001
+asserts:
+  - .memo == "=:BTC.BTC:{{ addr_btc_fox }}/{{ addr_xmr_fox }}:100000000"
+---
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: '{{ observe_txid 1 }}'
+      chain: XMR
+      from_address: xmrunknown1d7nfv2cck4ye248wm85e902rme3f2x9eg6etk2
+      to_address: {{ addr_xmr_dog }}
+      coins:
+        - amount: "10000000000"
+          asset: "XMR.XMR"
+      gas:
+        - amount: "5000"
+          asset: "XMR.XMR"
+      memo: "r:00001"
+    block_height: 10
+    xmr_mined_height: 10
+    finalise_height: 10
+    observed_pub_key: {{ pubkey_dog_eddsa }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 1
+  - .[0].chain == "XMR"
+  - .[0].in_hash == "{{ observe_txid 1 }}"
+  - .[0].original_memo == "REFUND:{{ observe_txid 1 }}"
+  - .[0].to_address == "{{ addr_xmr_fox }}"

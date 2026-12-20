@@ -1,0 +1,246 @@
+########################################################################################
+# Halt<Chain>NewSwaps and a resting limit order: an unfillable BTC -> ETH limit swap
+# rests in the advanced queue, then HaltETHNewSwaps is set. A new limit swap for the
+# same pair is refunded at ingress and its limit quote is refused, while the resting
+# order stays queued until its ttl expires and is then refunded once, leaving both
+# queues and the limit index empty.
+# Based on adv-swap-queue/queue-matrix/limit-swap-ttl-advanced.yaml.
+########################################################################################
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-eth-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-mimir
+key: EnableAdvSwapQueue
+value: 1
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+########################################################################################
+# a limit swap BTC -> ETH with a 10 block ttl rests in the queue before the halt
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "5000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "=<:ETH.ETH:{{ addr_eth_fox }}:99000000000/10/0"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/limit_swaps
+asserts:
+  - .limit_swaps|length == 1
+  - .limit_swaps[0].swap.tx.id == "{{ observe_txid 1 }}"
+  - .limit_swaps[0].time_to_expiry_blocks|tonumber == 10
+---
+type: check
+endpoint: http://localhost:1317/thorchain/quote/limit
+params:
+  from_asset: BTC.BTC
+  to_asset: ETH.ETH
+  amount: 5000000
+  destination: {{ addr_eth_fox }}
+  target_out: 99000000000
+asserts:
+  - .memo|startswith("=<:ETH.ETH:")
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+########################################################################################
+# halt new swaps to or from ETH
+########################################################################################
+type: tx-mimir
+key: HaltETHNewSwaps
+value: 1
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/inbound_addresses
+asserts:
+  - '[.[]|select(.chain == "ETH")][0].new_swaps_paused == true'
+  - all(.[]; .halted|not)
+---
+type: check
+endpoint: http://localhost:1317/thorchain/quote/limit
+params:
+  from_asset: BTC.BTC
+  to_asset: ETH.ETH
+  amount: 5000000
+  destination: {{ addr_eth_fox }}
+  target_out: 99000000000
+status: 400
+asserts:
+  - .message|contains("new swaps are halted")
+---
+########################################################################################
+# a new limit swap for the same pair is refunded at ingress; the resting order stays
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 2 }}"
+      chain: BTC
+      from_address: {{ addr_btc_pig }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "5000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "=<:ETH.ETH:{{ addr_eth_pig }}:99000000000/10/0"
+    block_height: 2
+    finalise_height: 2
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/limit_swaps
+asserts:
+  - .limit_swaps|length == 1
+  - .limit_swaps[0].swap.tx.id == "{{ observe_txid 1 }}"
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 1
+  - .[0].in_hash == "{{ observe_txid 2 }}"
+  - .[0].to_address == "{{ addr_btc_pig }}"
+  - .[0].coin.asset == "BTC.BTC"
+  - .[0].coin.amount == "${REFUND_NEW=4993000}"
+  - .[0].original_memo == "REFUND:{{ observe_txid 2 }}"
+---
+type: tx-observed-out
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 102 }}"
+      chain: BTC
+      from_address: {{ addr_btc_dog }}
+      to_address: {{ addr_btc_pig }}
+      coins:
+        - amount: "${REFUND_NEW}"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "REFUND:{{ observe_txid 2 }}"
+    block_height: 3
+    finalise_height: 3
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+########################################################################################
+# the resting order is still queued one block before its ttl expires
+########################################################################################
+type: create-blocks
+count: 6
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/limit_swaps
+asserts:
+  - .limit_swaps|length == 1
+  - .limit_swaps[0].swap.tx.id == "{{ observe_txid 1 }}"
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+########################################################################################
+# at expiry it is refunded once, and the queue and limit index are empty
+########################################################################################
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/swap
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/limit_swaps
+asserts:
+  - .limit_swaps|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 1
+  - .[0].in_hash == "{{ observe_txid 1 }}"
+  - .[0].to_address == "{{ addr_btc_fox }}"
+  - .[0].coin.asset == "BTC.BTC"
+  - .[0].coin.amount == "${REFUND_RESTING=4993000}"
+  - .[0].original_memo == "REFUND:{{ observe_txid 1 }}"
+---
+type: tx-observed-out
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 101 }}"
+      chain: BTC
+      from_address: {{ addr_btc_dog }}
+      to_address: {{ addr_btc_fox }}
+      coins:
+        - amount: "${REFUND_RESTING}"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "REFUND:{{ observe_txid 1 }}"
+    block_height: 4
+    finalise_height: 4
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/invariant/asgard
+asserts:
+  - .broken == false

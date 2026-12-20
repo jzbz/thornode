@@ -1,0 +1,253 @@
+########################################################################################
+# HaltNewSwaps (global): every new swap is refused, on every chain. An L1 swap is
+# refunded at ingress and a native swap sent with MsgDeposit fails. Inbound addresses
+# report new_swaps_paused on every chain and trading is not halted. Voting the key
+# back to 0 accepts both again.
+########################################################################################
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-eth-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-mimir
+key: HaltNewSwaps
+value: 1
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/mimir/key/HaltNewSwaps
+asserts:
+  - . == 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/inbound_addresses
+asserts:
+  - .|length > 1
+  - length > 0 and all(.[]; .new_swaps_paused == true)
+  - all(.[]; .halted|not)
+---
+type: check
+endpoint: http://localhost:1317/thorchain/quote/swap
+params:
+  from_asset: BTC.BTC
+  to_asset: ETH.ETH
+  amount: 1000000
+  destination: {{ addr_eth_fox }}
+status: 400
+asserts:
+  - .message|contains("new swaps are halted")
+---
+type: check
+endpoint: http://localhost:1317/thorchain/quote/swap
+params:
+  from_asset: THOR.RUNE
+  to_asset: ETH.ETH
+  amount: 1000000000
+  destination: {{ addr_eth_fox }}
+status: 400
+asserts:
+  - .message|contains("new swaps are halted")
+---
+########################################################################################
+# an L1 swap is refunded; a native swap in the same block fails
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "1000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "=:ETH.ETH:{{ addr_eth_fox }}"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "1000000000"
+    asset: "rune"
+memo: "=:ETH.ETH:{{ addr_eth_fox }}"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - '[.txs[]|select((.result.log // "")|contains("new swaps are halted"))]|length == 1'
+  - '[.txs[]|select((.result.log // "")|contains("new swaps are halted"))][0].result.code == 99'
+---
+# the failed deposit only cost fox the network fee
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/balances/{{ addr_thor_fox }}
+asserts:
+  - .balances[]|select(.denom == "rune")|.amount|tonumber == 2500000000000-2000000
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 1
+  - .[0].in_hash == "{{ observe_txid 1 }}"
+  - .[0].to_address == "{{ addr_btc_fox }}"
+  - .[0].coin.asset == "BTC.BTC"
+  - .[0].coin.amount == "${REFUND_BTC=993000}"
+  - .[0].original_memo == "REFUND:{{ observe_txid 1 }}"
+---
+type: tx-observed-out
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 101 }}"
+      chain: BTC
+      from_address: {{ addr_btc_dog }}
+      to_address: {{ addr_btc_fox }}
+      coins:
+        - amount: "${REFUND_BTC}"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10500"
+          asset: "BTC.BTC"
+      memo: "REFUND:{{ observe_txid 1 }}"
+    block_height: 2
+    finalise_height: 2
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+########################################################################################
+# voting the key back to 0 accepts L1 and native swaps again
+########################################################################################
+type: tx-mimir
+key: HaltNewSwaps
+value: 0
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/inbound_addresses
+asserts:
+  - length > 0 and all(.[]; .new_swaps_paused == false)
+---
+type: check
+endpoint: http://localhost:1317/thorchain/quote/swap
+params:
+  from_asset: THOR.RUNE
+  to_asset: ETH.ETH
+  amount: 1000000000
+  destination: {{ addr_eth_fox }}
+asserts:
+  - .expected_amount_out|tonumber > 0
+---
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 2 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "1000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "=:ETH.ETH:{{ addr_eth_fox }}"
+    block_height: 3
+    finalise_height: 3
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "1000000000"
+    asset: "rune"
+memo: "=:ETH.ETH:{{ addr_eth_fox }}"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 2
+  - '[.[]|select(.in_hash == "{{ observe_txid 2 }}")][0].to_address == "{{ addr_eth_fox }}"'
+  - '[.[]|select(.in_hash == "{{ observe_txid 2 }}")][0].coin.asset == "ETH.ETH"'
+  - '[.[]|select(.in_hash == "{{ observe_txid 2 }}")][0].coin.amount == "${OUT_ETH_AFTER=8974207}"'
+  - '[.[]|select(.in_hash == "{{ native_txid -1 }}")][0].to_address == "{{ addr_eth_fox }}"'
+  - '[.[]|select(.in_hash == "{{ native_txid -1 }}")][0].coin.asset == "ETH.ETH"'
+  - '[.[]|select(.in_hash == "{{ native_txid -1 }}")][0].coin.amount == "${OUT_ETH_NATIVE=8989390}"'
+---
+type: tx-observed-out
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 103 }}"
+      chain: ETH
+      from_address: {{ addr_eth_dog }}
+      to_address: {{ addr_eth_fox }}
+      coins:
+        - amount: "${OUT_ETH_AFTER}"
+          asset: "ETH.ETH"
+          decimals: 8
+      gas:
+        - amount: "960000"
+          asset: "ETH.ETH"
+      memo: "OUT:{{ observe_txid 2 }}"
+    block_height: 3
+    finalise_height: 3
+    observed_pub_key: {{ pubkey_dog }}
+  - tx:
+      id: "{{ observe_txid 104 }}"
+      chain: ETH
+      from_address: {{ addr_eth_dog }}
+      to_address: {{ addr_eth_fox }}
+      coins:
+        - amount: "${OUT_ETH_NATIVE}"
+          asset: "ETH.ETH"
+          decimals: 8
+      gas:
+        - amount: "960000"
+          asset: "ETH.ETH"
+      memo: "OUT:{{ native_txid -1 }}"
+    block_height: 3
+    finalise_height: 3
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/invariant/asgard
+asserts:
+  - .broken == false

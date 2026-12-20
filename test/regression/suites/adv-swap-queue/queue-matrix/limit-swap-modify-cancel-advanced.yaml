@@ -1,0 +1,114 @@
+########################################################################################
+# EnableAdvSwapQueue matrix: modify and cancel limit swaps through the ADVANCED queue.
+# Pair: limit-swap-modify-cancel-legacy.yaml sends the same txs with the queue off.
+#
+# The advanced queue rests the unfillable limit swaps: the modify changes fox's
+# target and the cancel (target 0) removes cat's order and refunds the deposit.
+########################################################################################
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-eth-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-mimir
+key: EnableAdvSwapQueue
+value: 1
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/balances/{{ addr_thor_fox }}
+asserts:
+  - .balances[]|select(.denom == "rune")|.amount == "2500000000000"
+---
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/balances/{{ addr_thor_cat }}
+asserts:
+  - .balances[]|select(.denom == "rune")|.amount == "2500000000000"
+---
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "10000000000"
+    asset: "rune"
+memo: "=<:BTC.BTC:{{ addr_btc_fox }}:99000000"
+---
+type: tx-deposit
+signer: {{ addr_thor_cat }}
+coins:
+  - amount: "5000000000"
+    asset: "rune"
+memo: "=<:ETH.ETH:{{ addr_eth_cat }}:99000000000"
+---
+type: create-blocks
+count: 1
+---
+# both rest in the queue
+type: check
+endpoint: http://localhost:1317/thorchain/queue/swap
+asserts:
+  - .|length == 2
+  - '[.[]|select(.tx.id == "{{ native_txid 2 }}")][0].trade_target == "99000000"'
+  - '[.[]|select(.tx.id == "{{ native_txid 3 }}")][0].trade_target == "99000000000"'
+---
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/balances/{{ addr_thor_fox }}
+asserts:
+  - .balances[]|select(.denom == "rune")|.amount == "2489998000000"
+---
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "1"
+    asset: "rune"
+memo: "m=<:10000000000THOR.RUNE:99000000BTC.BTC:9500000"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/swap
+asserts:
+  - .|length == 2
+  - '[.[]|select(.tx.id == "{{ native_txid 2 }}")][0].trade_target == "9500000"'
+---
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/balances/{{ addr_thor_fox }}
+asserts:
+  - .balances[]|select(.denom == "rune")|.amount == "2489995999999"
+---
+# cancel (target 0): the order leaves the queue and the deposit is refunded
+type: tx-deposit
+signer: {{ addr_thor_cat }}
+coins:
+  - amount: "1"
+    asset: "rune"
+memo: "m=<:5000000000THOR.RUNE:99000000000ETH.ETH:0"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/swap
+asserts:
+  - .|length == 1
+  - .[0].tx.id == "{{ native_txid 2 }}"
+---
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/balances/{{ addr_thor_cat }}
+asserts:
+  - .balances[]|select(.denom == "rune")|.amount == "2499995999999"
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/invariant/asgard
+asserts:
+  - .broken == false

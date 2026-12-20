@@ -1,0 +1,91 @@
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-pool-state.yaml" }}
+---
+# An unsigned outbound whose principal (99,995,000) the vault's 100M BTC ledger
+# covers, but not with its 10,000 MaxGas on top. MaxGas is a fee cap, not the fee
+# paid (the signer pays the actual fee, and repricing or ragnarok can exceed the
+# reservation on a payable payment), so vault_commitments reports the 5,000 gap
+# with the fee counted, without breaking; a principal shortfall breaks (see
+# vault-commitments-overcommitted).
+type: state
+genesis:
+  app_state:
+    thorchain:
+      tx_outs:
+        - height: "1"
+          tx_array:
+            - chain: BTC
+              coin:
+                amount: "99995000"
+                asset: BTC.BTC
+              gas_rate: "10"
+              in_hash: "{{ observe_txid 9 }}"
+              max_gas:
+                - amount: "10000"
+                  asset: BTC.BTC
+                  decimals: "8"
+              memo: "OUT:{{ observe_txid 9 }}"
+              to_address: {{ addr_btc_fox }}
+              vault_pub_key: {{ pubkey_dog }}
+---
+# asset_backing also owes the outbound (pool 100M + outbound 99,995,000 > 100M)
+type: create-blocks
+count: 1
+skip_invariant_routes:
+  - vault_commitments
+  - asset_backing
+---
+type: check
+endpoint: http://localhost:1317/thorchain/invariant/vault_commitments
+asserts:
+  - .broken == false
+  - '.msg == ["overcommitted: 5000 BTC.BTC ActiveVault vault {{ pubkey_dog }} holds 100000000, pending outbounds 100005000 (own gas cap, not compared)"]'
+---
+type: check
+endpoint: http://localhost:1317/thorchain/invariant/asset_backing
+asserts:
+  - .broken == true
+  - '.msg == ["insolvent: 99995000 BTC.BTC vaults hold 100000000 deficit 0, owe 199995000 (pool 100000000 trade 0 secured 0 swaps 0 outbounds 99995000)"]'
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vaults/asgard
+asserts:
+  - .[0].coins[]|select(.asset == "BTC.BTC")|.amount == "100000000"
+---
+# 99,995,000 more reaches the vault without touching the pool, covering both
+# (the ledger then matches pool plus outbounds, as the export check requires)
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "99995000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "noop"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+# every invariant route is checked again after this block
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/invariant/vault_commitments
+asserts:
+  - .broken == false
+  - .msg|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vaults/asgard
+asserts:
+  - .[0].coins[]|select(.asset == "BTC.BTC")|.amount == "199995000"

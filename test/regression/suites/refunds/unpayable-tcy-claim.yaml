@@ -1,0 +1,141 @@
+########################################################################################
+## A TCY claim naming a THOR address with a bech32m checksum, which nobody can sign for,
+## is refunded and leaves the claim untouched. The claimer can then claim to an address
+## that can be paid.
+########################################################################################
+type: env
+key: TCY_CLAIMING_HALT
+value: "0"
+---
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-eth-pool-state.yaml" }}
+---
+type: state
+genesis:
+  app_state:
+    bank:
+      balances:
+        - address: {{ addr_module_tcy_claim }}
+          coins:
+            - amount: "${BAL_TCY_CLAIM=20500000000}"
+              denom: tcy
+    auth:
+      accounts:
+        - "@type": /cosmos.auth.v1beta1.ModuleAccount
+          base_account:
+            account_number: "0"
+            address: {{ addr_module_tcy_claim }}
+            pub_key: ~
+            sequence: "0"
+          name: tcy_claim
+          permissions: []
+        - "@type": /cosmos.auth.v1beta1.ModuleAccount
+          base_account:
+            account_number: "1"
+            address: {{ addr_module_tcy_stake }}
+            pub_key: ~
+            sequence: "0"
+          name: tcy_stake
+          permissions: []
+    thorchain:
+      tcy_claimers:
+        - l1_address: {{ addr_btc_pig }}
+          amount: "${PIG_TCY=4000}"
+          asset: "BTC.BTC"
+---
+type: create-blocks
+count: 1
+---
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: BTC
+      from_address: {{ addr_btc_pig }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "10000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "tcy:tthor1qyyq79says4nyw2qga892hrrdfchslux0vn9gd"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - '[..|objects|select(.type? == "refund")]|length == 1'
+  - ..|objects|select(.type? == "refund")|.reason|contains("invalid rune address")
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 1
+  - .[0].to_address == "{{ addr_btc_pig }}"
+  - .[0].original_memo == "REFUND:{{ observe_txid 1 }}"
+---
+type: check
+endpoint: http://localhost:1317/thorchain/tcy_claimer/{{ addr_btc_pig }}
+asserts:
+  - .tcy_claimer|length == 1
+  - .tcy_claimer[0].amount|tonumber == ${PIG_TCY}
+---
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/balances/{{ addr_module_tcy_claim }}
+asserts:
+  - .balances[]|select(.denom == "tcy")|.amount|tonumber == ${BAL_TCY_CLAIM}
+---
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/balances/{{ addr_module_tcy_stake }}
+asserts:
+  - '[.balances[]|select(.denom == "tcy")]|length == 0'
+---
+type: check
+endpoint: http://localhost:1317/thorchain/tcy_stakers
+asserts:
+  - '[.tcy_stakers[]|select(.amount != "0")]|length == 0'
+---
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 2 }}"
+      chain: BTC
+      from_address: {{ addr_btc_pig }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "10000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "tcy:{{ addr_thor_pig }}"
+    block_height: 2
+    finalise_height: 2
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/tcy_staker/{{ addr_thor_pig }}
+asserts:
+  - .amount|tonumber == ${PIG_TCY}
+---
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/balances/{{ addr_module_tcy_stake }}
+asserts:
+  - .balances[]|select(.denom == "tcy")|.amount|tonumber == ${PIG_TCY}
+---
+# the coin sent with an accepted claim is not credited to a pool
+type: fail-export-invariants

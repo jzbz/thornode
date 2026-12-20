@@ -1,0 +1,418 @@
+########################################################################################
+## A direct XMR deposit has no known sender. If it needs a refund and its memo has no
+## refund address the network can pay, it is donated to the pool, as one that names none
+## is, rather than left as an outbound that is never signed. An unpayable affiliate alone
+## does not fail an add. A deposit to an inactive vault stays there, since it does not
+## back the pool.
+########################################################################################
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-xmr-split-vault-pool-state.yaml" }}
+---
+# a retired XMR monovault (fox FROST key) that still receives a late inbound
+type: state
+genesis:
+  app_state:
+    thorchain:
+      vaults:
+        - block_height: "0"
+          chains:
+            - THOR
+            - XMR
+          inbound_tx_count: "1"
+          membership:
+            - {{ pubkey_dog }}
+          pub_key: {{ pubkey_fox }}
+          pub_key_eddsa: {{ pubkey_fox_eddsa }}
+          pub_key_frost: {{ pubkey_fox_eddsa }}
+          status: InactiveVault
+          type: AsgardVault
+---
+type: create-blocks
+count: 1
+---
+type: tx-mimir
+key: EnableAdvSwapQueue
+value: 0
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/XMR.XMR
+asserts:
+  - .balance_asset == "1000000000000"
+---
+########################################################################################
+# A swap that misses its price limit and names an integrated refund address
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: '{{ observe_txid 1 }}'
+      chain: XMR
+      from_address: xmrunknown1d7nfv2cck4ye248wm85e902rme3f2x9eg6etk2
+      to_address: {{ addr_xmr_dog }}
+      coins:
+        - amount: "10000000000"
+          asset: "XMR.XMR"
+      gas:
+        - amount: "5000"
+          asset: "XMR.XMR"
+      memo: "=:BTC.BTC:{{ addr_btc_fox }}/4CdvgtrwKjggnkXTAXRu7peYZruMJNii9EHrneXZie344btcwjvbzMbDvRcXvC4h4667vpwhdQWwPivq8ZfVPsGJeEvzNowpChm17H3MqL:100000000"
+    block_height: 10
+    xmr_mined_height: 10
+    finalise_height: 10
+    observed_pub_key: {{ pubkey_dog_eddsa }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/XMR.XMR
+asserts:
+  - .balance_asset == "1010000000000"
+---
+########################################################################################
+# An add whose THOR address is valid but whose paid affiliate is an ETH address: the
+# affiliate is dropped and the whole deposit is credited to the depositor
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: '{{ observe_txid 2 }}'
+      chain: XMR
+      from_address: xmrunknown1yqtan6smc3du0l4h52y9ufjs04t2tsvwx80v75
+      to_address: {{ addr_xmr_dog }}
+      coins:
+        - amount: "10000000000"
+          asset: "XMR.XMR"
+      gas:
+        - amount: "5000"
+          asset: "XMR.XMR"
+      memo: "+:XMR.XMR:{{ addr_thor_fox }}:{{ addr_eth_fox }}:100"
+    block_height: 12
+    xmr_mined_height: 12
+    finalise_height: 12
+    observed_pub_key: {{ pubkey_dog_eddsa }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/XMR.XMR/liquidity_provider/{{ addr_thor_fox }}
+asserts:
+  - .pending_asset == "10000000000"
+---
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "1000000000"
+    asset: "rune"
+memo: "+:XMR.XMR:{{ addr_xmr_fox }}"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/XMR.XMR/liquidity_provider/{{ addr_thor_fox }}
+asserts:
+  - .asset_address == "{{ addr_xmr_fox }}"
+  - .pending_asset == "0"
+  - .pending_rune == "0"
+  - .units|tonumber > 0
+---
+########################################################################################
+# The advanced swap queue, with a BTC destination that has no witness version and no
+# refund address
+########################################################################################
+type: tx-mimir
+key: EnableAdvSwapQueue
+value: 1
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: '{{ observe_txid 3 }}'
+      chain: XMR
+      from_address: xmrunknown1y3mty60nyg4h3p875yzuwfapypxmw5pvhfezdx
+      to_address: {{ addr_xmr_dog }}
+      coins:
+        - amount: "10000000000"
+          asset: "XMR.XMR"
+      gas:
+        - amount: "5000"
+          asset: "XMR.XMR"
+      memo: "=:BTC.BTC:tb1rsqsdv43tvudk96d84prp78qlpdfu5w7j4w3vl"
+    block_height: 15
+    xmr_mined_height: 15
+    finalise_height: 15
+    observed_pub_key: {{ pubkey_dog_eddsa }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/XMR.XMR
+asserts:
+  - .balance_asset == "1030000000000"
+---
+########################################################################################
+# The advanced queue settling a swap that misses its price limit donates it once
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: '{{ observe_txid 4 }}'
+      chain: XMR
+      from_address: xmrunknown1d7nfv2cck4ye248wm85e902rme3f2x9eg6etk2
+      to_address: {{ addr_xmr_dog }}
+      coins:
+        - amount: "10000000000"
+          asset: "XMR.XMR"
+      gas:
+        - amount: "5000"
+          asset: "XMR.XMR"
+      memo: "=:BTC.BTC:{{ addr_btc_fox }}/4CdvgtrwKjggnkXTAXRu7peYZruMJNii9EHrneXZie344btcwjvbzMbDvRcXvC4h4667vpwhdQWwPivq8ZfVPsGJeEvzNowpChm17H3MqL:100000000"
+    block_height: 18
+    xmr_mined_height: 18
+    finalise_height: 18
+    observed_pub_key: {{ pubkey_dog_eddsa }}
+---
+type: create-blocks
+count: 1
+---
+type: create-blocks
+count: 2
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/XMR.XMR
+asserts:
+  - .balance_asset == "1040000000000"
+---
+########################################################################################
+# An add naming an integrated address with an unpayable affiliate: neither is kept, so
+# the RUNE side can supply a payable XMR address and the position can be withdrawn
+########################################################################################
+type: tx-send
+from_address: {{ addr_thor_fox }}
+to_address: {{ addr_thor_pig }}
+amount:
+  - amount: "5000000000"
+    denom: "rune"
+---
+type: create-blocks
+count: 1
+---
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: '{{ observe_txid 5 }}'
+      chain: XMR
+      from_address: xmrunknown1yqtan6smc3du0l4h52y9ufjs04t2tsvwx80v75
+      to_address: {{ addr_xmr_dog }}
+      coins:
+        - amount: "10000000000"
+          asset: "XMR.XMR"
+      gas:
+        - amount: "5000"
+          asset: "XMR.XMR"
+      memo: "+:XMR.XMR:{{ addr_thor_pig }}/4CdvgtrwKjggnkXTAXRu7peYZruMJNii9EHrneXZie344btcwjvbzMbDvRcXvC4h4667vpwhdQWwPivq8ZfVPsGJeEvzNowpChm17H3MqL:{{ addr_eth_fox }}:100"
+    block_height: 22
+    xmr_mined_height: 22
+    finalise_height: 22
+    observed_pub_key: {{ pubkey_dog_eddsa }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/XMR.XMR/liquidity_provider/{{ addr_thor_pig }}
+asserts:
+  - .pending_asset == "10000000000"
+  - .asset_address == null
+---
+type: tx-deposit
+signer: {{ addr_thor_pig }}
+coins:
+  - amount: "1000000000"
+    asset: "rune"
+memo: "+:XMR.XMR:{{ addr_xmr_pig }}"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/XMR.XMR/liquidity_provider/{{ addr_thor_pig }}
+asserts:
+  - .asset_address == "{{ addr_xmr_pig }}"
+  - .pending_asset == "0"
+  - .units|tonumber > 0
+---
+type: tx-deposit
+signer: {{ addr_thor_pig }}
+coins:
+  - amount: "0"
+    asset: "rune"
+memo: "-:XMR.XMR:10000"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 1
+  - .[0].chain == "XMR"
+  - .[0].to_address == "{{ addr_xmr_pig }}"
+---
+########################################################################################
+# Late deposits to the inactive vault, with an integrated refund address and with none:
+# the coins stay in that vault, and the pool is not credited
+########################################################################################
+type: check
+endpoint: http://localhost:1317/thorchain/pool/XMR.XMR
+asserts:
+  - .balance_asset == "${POOL_XMR=1039853323657}"
+---
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: '{{ observe_txid 6 }}'
+      chain: XMR
+      from_address: xmrunknown1y3mty60nyg4h3p875yzuwfapypxmw5pvhfezdx
+      to_address: {{ addr_xmr_fox }}
+      coins:
+        - amount: "10000000000"
+          asset: "XMR.XMR"
+      gas:
+        - amount: "5000"
+          asset: "XMR.XMR"
+      memo: "=:BTC.BTC:{{ addr_btc_fox }}/4CdvgtrwKjggnkXTAXRu7peYZruMJNii9EHrneXZie344btcwjvbzMbDvRcXvC4h4667vpwhdQWwPivq8ZfVPsGJeEvzNowpChm17H3MqL"
+    block_height: 26
+    xmr_mined_height: 26
+    finalise_height: 26
+    observed_pub_key: {{ pubkey_fox_eddsa }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - '[..|objects|select(.type? == "refund")]|length == 1'
+  - ..|objects|select(.type? == "refund")|.reason|contains("left in inactive vault")
+---
+# a re-org removes that deposit: its errata debits the vault but not the pool
+type: tx-errata-tx
+signer: {{ addr_thor_dog }}
+tx_id: '{{ observe_txid 6 }}'
+chain: XMR
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/tx/details/{{ observe_txid 6 }}
+asserts:
+  - .tx.status == "reverted"
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vault/{{ pubkey_fox }}
+asserts:
+  - '[.coins[]?|select(.asset == "XMR.XMR" and .amount != "0")]|length == 0'
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/XMR.XMR
+asserts:
+  - .balance_asset == "${POOL_XMR}"
+---
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: '{{ observe_txid 7 }}'
+      chain: XMR
+      from_address: xmrunknown1d7nfv2cck4ye248wm85e902rme3f2x9eg6etk2
+      to_address: {{ addr_xmr_fox }}
+      coins:
+        - amount: "10000000000"
+          asset: "XMR.XMR"
+      gas:
+        - amount: "5000"
+          asset: "XMR.XMR"
+      memo: "not a valid memo"
+    block_height: 28
+    xmr_mined_height: 28
+    finalise_height: 28
+    observed_pub_key: {{ pubkey_fox_eddsa }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - '[..|objects|select(.type? == "refund")]|length == 1'
+  - ..|objects|select(.type? == "refund")|.reason|contains("left in inactive vault")
+---
+type: create-blocks
+count: 2
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vault/{{ pubkey_fox }}
+asserts:
+  - .status == "InactiveVault"
+  - .coins[]|select(.asset == "XMR.XMR")|.amount == "10000000000"
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/XMR.XMR
+asserts:
+  - .balance_asset == "${POOL_XMR}"

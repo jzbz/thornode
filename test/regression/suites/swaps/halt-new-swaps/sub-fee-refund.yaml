@@ -1,0 +1,99 @@
+########################################################################################
+# Halt<Chain>NewSwaps and an inbound too small to refund: under HaltBTCNewSwaps a BTC
+# -> ETH swap of 5000 sats is refused at ingress, but the refund can't pay the BTC
+# outbound fee (7000 sats here). Nothing is queued: the refund event reports the
+# failure, and the 5000 sats are credited to the BTC pool once (a donate event), so
+# pool and vault stay equal.
+########################################################################################
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-eth-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-mimir
+key: HaltBTCNewSwaps
+value: 1
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/inbound_addresses
+asserts:
+  - '[.[]|select(.chain == "BTC")][0].new_swaps_paused == true'
+  - '[.[]|select(.chain == "ETH")][0].new_swaps_paused == false'
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/BTC.BTC
+asserts:
+  - .balance_asset|tonumber == ${POOL_BTC=100000000}
+---
+########################################################################################
+# a halted BTC inbound below the outbound fee
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "5000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "=:ETH.ETH:{{ addr_eth_fox }}"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - '[..|select(.type? == "swap")]|length == 0'
+  - '[..|select(.type? == "scheduled_outbound")]|length == 0'
+  - '[..|select(.type? == "refund")]|length == 1'
+  - ..|select(.type? == "refund").reason|startswith("new swaps halted; fail to refund (5000 BTC.BTC)")
+  - '[..|select(.type? == "donate")]|length == 1'
+  - ..|select(.type? == "donate").coin == "5000 BTC.BTC"
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/swap
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/BTC.BTC
+asserts:
+  - .balance_asset|tonumber == ${POOL_BTC} + 5000
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vaults/asgard
+asserts:
+  - '[.[].coins[]|select(.asset == "BTC.BTC").amount|tonumber]|add == ${POOL_BTC} + 5000'
+---
+########################################################################################
+# a later block credits nothing more
+########################################################################################
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/BTC.BTC
+asserts:
+  - .balance_asset|tonumber == ${POOL_BTC} + 5000

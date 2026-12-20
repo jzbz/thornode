@@ -1,0 +1,197 @@
+########################################################################################
+## A stale migrate is not marked while its chain is solvency-halted, so the halt can still
+## net it at its cutoff and lift.
+## - SigningTransactionPeriod is 10, so the migrate lifetime is 100 blocks
+## - fox is retiring with 0.5 BTC and MIGRATE:2 (0.2 BTC) pending, ticks at 30k
+## - past the lifetime, fox reports 0.05 BTC (0.25 BTC short beyond the netted migrate):
+##   BTC halts
+## - fox's tick (120) comes under the halt: the migrate is not marked and no reissue is
+##   scheduled
+## - fox then reports 0.3 BTC (only the migrate's late spend): the cutoff still nets the
+##   unmarked migrate, so BTC unhalts
+## - the next tick after the lift (150) marks it and schedules the reissue
+## Marked under the halt, the migrate would drop out of the cutoff's netting and its
+## reissue would fall after the cutoff, so the halt would hold.
+########################################################################################
+type: env
+key: SIGNING_TRANSACTION_PERIOD
+value: "10"
+---
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-pool-state.yaml" }}
+---
+type: state
+genesis:
+  app_state:
+    thorchain:
+      mimirs:
+        - key: DollarsPerRune
+          value: "500000000"
+        - key: FundMigrationInterval
+          value: "30"
+      # export invariant at the end: vaults (1.5 BTC) == pool (1.0001 BTC) + the
+      # reissue still queued (0.4999 BTC, all of fox's BTC less gas)
+      pools:
+        - LP_units: "100000000000"
+          asset: BTC.BTC
+          balance_asset: "100010000"
+          balance_rune: "100000000000"
+          decimals: "8"
+          pending_inbound_asset: "0"
+          pending_inbound_rune: "0"
+          status: Available
+          synth_units: "0"
+      vaults:
+        - block_height: "0"
+          chains:
+            - THOR
+            - BTC
+            - LTC
+            - BCH
+            - ETH
+            - DOGE
+            - AVAX
+            - GAIA
+          coins:
+            - amount: "50000000"
+              asset: BTC.BTC
+              decimals: "8"
+          inbound_tx_count: "1"
+          membership:
+            - {{ pubkey_dog }}
+          pub_key: {{ pubkey_fox }}
+          status: RetiringVault
+          type: AsgardVault
+          pending_tx_block_heights:
+            - "2"
+      tx_outs:
+        - height: "2"
+          tx_array:
+            - chain: BTC
+              to_address: {{ addr_btc_dog }}
+              vault_pub_key: {{ pubkey_fox }}
+              coin:
+                asset: BTC.BTC
+                amount: "20000000"
+                decimals: "8"
+              memo: "MIGRATE:2"
+              max_gas:
+                - asset: BTC.BTC
+                  amount: "10000"
+                  decimals: "8"
+              gas_rate: "7"
+              in_hash: "0000000000000000000000000000000000000000000000000000000000000000"
+---
+type: create-blocks
+count: 10
+---
+type: tx-solvency
+signer: {{ addr_thor_dog }}
+chain: "BTC"
+pub_key: {{ pubkey_fox }}
+coins:
+  - amount: "30000000"
+    asset: "BTC.BTC"
+    decimals: 8
+Height: 1
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/mimir
+asserts:
+  - (.SOLVENCYHALTBTCCHAIN // 0) == 0
+---
+type: create-blocks
+count: 93
+---
+type: check
+endpoint: http://localhost:1317/thorchain/lastblock
+asserts:
+  - .[0].thorchain == 104
+---
+########################################################################################
+# past the lifetime: a real shortfall beyond the migrate halts BTC
+########################################################################################
+type: tx-solvency
+signer: {{ addr_thor_dog }}
+chain: "BTC"
+pub_key: {{ pubkey_fox }}
+coins:
+  - amount: "5000000"
+    asset: "BTC.BTC"
+    decimals: 8
+Height: 2
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/mimir
+asserts:
+  - .SOLVENCYHALTBTCCHAIN == 105
+---
+type: create-blocks
+count: 16
+---
+type: check
+endpoint: http://localhost:1317/thorchain/lastblock
+asserts:
+  - .[0].thorchain == 121
+---
+########################################################################################
+# fox's tick (120) came under the halt: not marked, no reissue
+########################################################################################
+type: check
+endpoint: http://localhost:1317/thorchain/vault/{{ pubkey_fox }}
+asserts:
+  - .pending_tx_block_heights == [2]
+---
+########################################################################################
+# only the migrate's late spend is missing: netted at the cutoff, BTC unhalts
+########################################################################################
+type: tx-solvency
+signer: {{ addr_thor_dog }}
+chain: "BTC"
+pub_key: {{ pubkey_fox }}
+coins:
+  - amount: "30000000"
+    asset: "BTC.BTC"
+    decimals: 8
+Height: 3
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/mimir
+asserts:
+  - (.SOLVENCYHALTBTCCHAIN // 0) == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vault/{{ pubkey_fox }}
+asserts:
+  - .pending_tx_block_heights == [2]
+---
+type: create-blocks
+count: 28
+---
+type: check
+endpoint: http://localhost:1317/thorchain/lastblock
+asserts:
+  - .[0].thorchain == 150
+---
+########################################################################################
+# the first tick after the lift marks it and schedules the reissue
+########################################################################################
+type: check
+endpoint: http://localhost:1317/thorchain/vault/{{ pubkey_fox }}
+asserts:
+  - (.pending_tx_block_heights // []) | length == 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vault/{{ pubkey_fox }}
+asserts:
+  - .pending_tx_block_heights[0] == 150

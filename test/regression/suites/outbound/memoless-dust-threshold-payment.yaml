@@ -1,0 +1,92 @@
+{{ template "default-state.yaml" }}
+---
+{{ template "eth-usdc-token-gas-reserve-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+########################################################################################
+# A refund that pays exactly the ETH DustThreshold (1000) after the outbound fee.
+# Mocknet sends refunds memoless, so the vault pays fox exactly DustThreshold with
+# no memo: the same shape bifrost gives a cancel. It is a real payment to another
+# address, not a self-send, so it must complete the refund and debit the vault.
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: ETH
+      from_address: {{ addr_eth_fox }}
+      to_address: {{ addr_eth_dog }}
+      coins:
+        - amount: "${IN_AMOUNT=641000}"
+          asset: "ETH.ETH"
+          decimals: 8
+      gas:
+        - amount: "960000"
+          asset: "ETH.ETH"
+      memo: "=:INVALID.ASSET:{{ addr_eth_fox }}"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 1
+  - .[0].vault_pub_key == "{{ pubkey_dog }}"
+  - .[0].to_address == "{{ addr_eth_fox }}"
+  - .[0].coin.asset == "ETH.ETH"
+  - .[0].coin.amount == "1000"
+  - (.[0].memo // "") == ""
+  - .[0].original_memo|startswith("REFUND:")
+  - .[0].max_gas[0].amount|tonumber == ${MAX_GAS=960000}
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vault/{{ pubkey_dog }}
+asserts:
+  - .coins[]|select(.asset == "ETH.ETH")|.amount|tonumber == ${VAULT_BEFORE=1500641000}
+---
+type: tx-observed-out
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 2 }}"
+      chain: ETH
+      from_address: {{ addr_eth_dog }}
+      to_address: {{ addr_eth_fox }}
+      coins:
+        - amount: "1000"
+          asset: "ETH.ETH"
+          decimals: 8
+      gas:
+        - amount: "${MAX_GAS}"
+          asset: "ETH.ETH"
+      memo: ""
+    block_height: 2
+    finalise_height: 2
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+# the refund is complete and the vault paid the principal and the gas
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vault/{{ pubkey_dog }}
+asserts:
+  - .coins[]|select(.asset == "ETH.ETH")|.amount|tonumber == ${VAULT_BEFORE}-1000-${MAX_GAS}
+---
+type: check
+endpoint: http://localhost:1317/thorchain/tx/{{ observe_txid 1 }}
+asserts:
+  - .observed_tx.status == "done"
+  - .observed_tx.out_hashes|length == 1

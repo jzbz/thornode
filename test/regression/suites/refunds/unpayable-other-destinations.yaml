@@ -1,0 +1,216 @@
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-eth-gaia-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pools
+asserts:
+  - .|length == 3
+---
+########################################################################################
+# RUNE deposit to a GAIA destination with a bech32m checksum, which the Cosmos SDK
+# does not decode. The deposit is rejected and no outbound is queued.
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "300000000"
+    asset: "rune"
+memo: "=:GAIA.ATOM:cosmos1qyyq79says4nyw2qga892hrrdfchsluxdumwyh"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .|[..|select(.code?)]|length == 1
+  - ..|select(.code?).log|contains("cannot be paid")
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+########################################################################################
+# RUNE deposit to an LTC witness v2 destination, which the LTC signer cannot decode.
+# The intake check rejects it before the missing LTC pool matters.
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "300000000"
+    asset: "rune"
+memo: "=:LTC.LTC:ltc1zqyyq79says4nyw2qga892hrrdfchslux3k2fhg4fkzmma3wv60dqhu8g00"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .|[..|select(.code?)]|length == 1
+  - ..|select(.code?).log|contains("cannot be paid")
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 0
+---
+########################################################################################
+# Control: a 32-byte GAIA destination (a contract or module account) is paid.
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "100000000000"
+    asset: "rune"
+memo: "=:GAIA.ATOM:cosmos1qyyq79says4nyw2qga892hrrdfchslux3k2fhg4fkzmma3wv60dqjvnycd"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .|[..|objects|select(.code? != null and .code != 0)]|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 1
+  - .[0]|.to_address == "cosmos1qyyq79says4nyw2qga892hrrdfchslux3k2fhg4fkzmma3wv60dqjvnycd"
+  - .[0]|.coin.asset == "GAIA.ATOM"
+---
+########################################################################################
+# A BTC inbound swapping to RUNE for a THOR destination with a bech32m checksum. The
+# native payout could not decode it, so the swap would execute and its output would
+# be lost. The inbound is refunded to the sender instead: the pool gains only the
+# refund's outbound fee (7000 sats), not the 0.05 BTC.
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "5000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "=:THOR.RUNE:tthor1qyyq79says4nyw2qga892hrrdfchslux0vn9gd"
+    block_height: 4
+    finalise_height: 4
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 2
+  - .|map(select(.in_hash == "{{ observe_txid 1 }}"))|length == 1
+  - .[]|select(.in_hash == "{{ observe_txid 1 }}")|.to_address == "{{ addr_btc_fox }}"
+  - .[]|select(.in_hash == "{{ observe_txid 1 }}")|.original_memo == "REFUND:{{ observe_txid 1 }}"
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/BTC.BTC
+asserts:
+  - .balance_asset|tonumber == 100007000
+---
+########################################################################################
+# Control: the same payload with a bech32 checksum receives the RUNE.
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 2 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "5000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "=:THOR.RUNE:tthor1qyyq79says4nyw2qga892hrrdfchslux6srfd0"
+    block_height: 5
+    finalise_height: 5
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/balances/tthor1qyyq79says4nyw2qga892hrrdfchslux6srfd0
+asserts:
+  - .balances[]|select(.denom == "rune")|.amount|tonumber > 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/BTC.BTC
+asserts:
+  - .balance_asset|tonumber > 100000000
+---
+########################################################################################
+# An add liquidity paying an affiliate whose address belongs to another chain is
+# rejected: that address would become the asset address of the affiliate's BTC
+# position, which withdrawals could never pay.
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "100000000"
+    asset: "rune"
+memo: "+:BTC.BTC:{{ addr_btc_fox }}:{{ addr_eth_fox }}:100"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .|[..|select(.code?)]|length == 1
+  - ..|select(.code?).log|contains("affiliate address")
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/BTC.BTC/liquidity_providers
+asserts:
+  - .|map(select(.rune_address == "{{ addr_thor_fox }}"))|length == 0
+---
+########################################################################################
+# An affiliate with zero basis points gets no position, so an address the signer
+# cannot pay does not stop the deposit, and the depositor is credited in full.
+########################################################################################
+type: tx-deposit
+signer: {{ addr_thor_fox }}
+coins:
+  - amount: "100000000"
+    asset: "rune"
+memo: "+:BTC.BTC:{{ addr_btc_fox }}:tb1rsqsdv43tvudk96d84prp78qlpdfu5w7j4w3vl:0"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .|[..|objects|select(.code? != null and .code != 0)]|length == 0
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pool/BTC.BTC/liquidity_providers
+asserts:
+  - .|map(select(.rune_address == "{{ addr_thor_fox }}"))|length == 1
+  - .[]|select(.rune_address == "{{ addr_thor_fox }}")|.pending_rune|tonumber == 100000000
+  - .|map(select(.asset_address == "tb1rsqsdv43tvudk96d84prp78qlpdfu5w7j4w3vl"))|length == 0

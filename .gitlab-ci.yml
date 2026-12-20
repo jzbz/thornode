@@ -1,0 +1,1500 @@
+image: golang:1.26.12
+
+# Retry jobs that failed for infrastructure reasons, never on script_failure.
+# Server-side execution timeouts are left out: those jobs really ran too long.
+# Exit code 75 (EX_TEMPFAIL) is how our own scripts flag an infrastructure
+# failure the runner cannot classify, e.g. the dind service never came up.
+# A job-level `retry:` replaces this entirely, so jobs that set their own must
+# repeat these reasons.
+default:
+  # Auto-cancel leaves a pipeline alone once any non-interruptible job has
+  # started, so without this a superseded MR pipeline always ran to the end.
+  interruptible: true
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - runner_external_dependency_failure
+      - runner_interrupted
+      - api_failure
+      - stuck_pending_with_matching_runners
+      - no_updates_running
+      - scheduler_failure
+      - unknown_failure
+      - data_integrity_failure
+    exit_codes:
+      - 75
+
+# MR pipelines: a newer push cancels the superseded pipeline, and the first
+# failed job cancels the rest of its pipeline. Retries and allow_failure jobs
+# don't count as failed for this. Tag and protected-branch pipelines publish
+# images and docs, so they always run to completion.
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+    on_job_failure: all
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+    - if: $CI_COMMIT_TAG
+      auto_cancel: &no_auto_cancel
+        on_new_commit: none
+        on_job_failure: none
+    - if: $CI_COMMIT_REF_PROTECTED == "true"
+      auto_cancel: *no_auto_cancel
+    - if: $CI_PIPELINE_SOURCE == "api"
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "webide"
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+
+variables:
+  # Runner tag for the short jobs (see .small-runner). A project CI/CD variable
+  # overrides this, so SMALL_RUNNER_TAG=thorchain sends them back to any runner
+  # without an MR if the small runners are down.
+  SMALL_RUNNER_TAG: small
+  DOCKER_HOST: tcp://docker:2376
+  DOCKER_TLS_CERTDIR: /certs
+  DOCKER_TLS_VERIFY: 1
+  DOCKER_CERT_PATH: $DOCKER_TLS_CERTDIR/client
+  GOMODCACHE: /go-mod-cache
+  GOCACHE: /go-build-cache
+  # tss-lib-private is a private GitLab subgroup repo; skip proxy.golang.org / sumdb
+  # and resolve directly so the per-job git auth below takes effect.
+  GOPRIVATE: gitlab.com/thorchain/tss/tss-lib-private.git
+  # Download the toolchain pinned in go.mod (toolchain go1.26.12) when an image
+  # ships an older Go (the CI tools image's Go is a floor, not a pin).
+  GOTOOLCHAIN: auto
+  SAST_EXCLUDED_ANALYZERS: eslint,bandit,semgrep
+  # Published by build-ci-tools-image; see ci/Dockerfile.ci-tools before bumping.
+  # Pinned to the digest that job printed ("Pin jobs to: ..."): any Developer's
+  # CI_JOB_TOKEN can push to this registry, so the tag alone is not trusted.
+  CI_TOOLS_IMAGE: $CI_REGISTRY_IMAGE/ci/tools:2@sha256:29b5fe763a4b6fd27e5f7a19c8744e1f9dc39870dcb6ac571661d44cbb5d0e7c
+  # Let the runner retry the stages it owns. A failed source fetch ("fetch-pack:
+  # unexpected disconnect", "GitLab is currently unable to handle this request
+  # due to load") is reported as script_failure, so `retry:` cannot catch it.
+  GET_SOURCES_ATTEMPTS: 3
+  ARTIFACT_DOWNLOAD_ATTEMPTS: 3
+  RESTORE_CACHE_ATTEMPTS: 3
+  EXECUTOR_JOB_SECTION_ATTEMPTS: 3
+  # Shallow clone. The project default is a full clone (941MB of history), which
+  # averaged 78s per job, about 14% of all runner time on 2026-09-22..29. Only
+  # fork needs history (a merge base with the target branch) and sets
+  # GIT_DEPTH 0 itself; secret_detection sets its own 50 in the template.
+  GIT_DEPTH: "20"
+  SAST_EXCLUDED_PATHS: spec, test, tests, tmp, .cache
+
+# The dind jobs run in the prebuilt tools image (ci/Dockerfile.ci-tools)
+# instead of installing packages with `apk add` on every job.
+.use_dind: &use_dind
+  image: $CI_TOOLS_IMAGE
+  services:
+    - docker:28.5.2-dind
+
+# Wait for the dind service before the first docker command. If it never
+# answers ("dial tcp ...:2376: connect: no route to host"), exit 75 so the
+# default retry picks the job up instead of failing it as a script error.
+# https://gitlab.com/gitlab-org/gitlab-runner/-/issues/27384#note_497228752
+.wait-for-dind:
+  before_script:
+    - |
+      i=0
+      until docker info >/dev/null 2>&1; do
+        i=$((i + 1))
+        if [ "$i" -ge 60 ]; then
+          echo "dind service at $DOCKER_HOST did not answer within 60s"
+          docker info || true
+          exit 75
+        fi
+        echo "Waiting for docker to start"
+        sleep 1
+      done
+
+# Registry setup for dind jobs, after .wait-for-dind:
+# - Log in to Docker Hub for the higher pull rate limit. The login is only a
+#   rate-limit courtesy, so after 3 attempts carry on anonymously rather than
+#   fail (2026-09-14..28: 19 jobs died on this login alone).
+# - Export DOCKER_MIRROR, the group dependency proxy prefix, for docker builds
+#   and in-dind pulls. It stays unset when the pipeline user cannot use the
+#   proxy (users outside the thorchain group get "manifest unknown" and fall
+#   back to Docker Hub), so never use it for job or service images.
+.dind-registries:
+  before_script:
+    - |
+      for i in 1 2 3; do
+        echo "$DOCKER_HUB_PASSWD" | docker login -u thornode --password-stdin && break
+        if [ "$i" = 3 ]; then
+          echo "Docker Hub login failed 3 times; continuing with anonymous pulls"
+        else
+          sleep 10
+        fi
+      done
+    - |
+      if [ -n "$CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX" ]; then
+        export DOCKER_MIRROR="${CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX}/"
+        if ! echo "$CI_DEPENDENCY_PROXY_PASSWORD" | docker login "$CI_DEPENDENCY_PROXY_SERVER" -u "$CI_DEPENDENCY_PROXY_USER" --password-stdin; then
+          echo "Dependency proxy login failed; falling back to Docker Hub"
+          unset DOCKER_MIRROR
+        # imagetools resolves the manifest in ~1s; `docker manifest inspect`
+        # took 16-32s against the dependency proxy in every dind job.
+        elif ! docker buildx imagetools inspect "${DOCKER_MIRROR}golang:1.26.12" >/dev/null 2>&1; then
+          echo "Dependency proxy missing golang:1.26.12; falling back to Docker Hub"
+          unset DOCKER_MIRROR
+        fi
+      fi
+
+# Pull proto-builder from this project's registry, where mirror-ci-images
+# copies it on protected branches, instead of ghcr.io (2026-09-14..28: 55 proto
+# job failures on ghcr.io token and manifest timeouts). Falls back to ghcr.io
+# when the mirror lacks the version the Makefile pins, e.g. in the MR that
+# bumps protoVer. Any Developer's CI_JOB_TOKEN can push to this registry, so
+# the image is always pulled by the Makefile's protoDigest, never by tag alone.
+.proto-builder-image:
+  before_script:
+    - |
+      PROTO_VER=$(sed -n 's/^protoVer=//p' Makefile)
+      PROTO_DIGEST=$(sed -n 's/^protoDigest=//p' Makefile)
+      PROTO_MIRROR="$CI_REGISTRY_IMAGE/ci/proto-builder"
+      if docker pull -q "$PROTO_MIRROR:$PROTO_VER@$PROTO_DIGEST" >/dev/null 2>&1; then
+        export PROTO_BUILDER_REPO="$PROTO_MIRROR"
+      else
+        echo "$PROTO_MIRROR:$PROTO_VER@$PROTO_DIGEST unavailable; pulling proto-builder from ghcr.io"
+      fi
+
+# buf.build's edge answers the Finland runner's egress IP with HTTP 403, so the
+# BUF_PROXY CI/CD variable routes buf through a proxy (see the Makefile). That
+# proxy only works from Finland: from any other runner it refuses the
+# connection and buf fails with "the server hosted at that remote is
+# unavailable". Keep BUF_PROXY only when this runner cannot reach api.buf.build
+# itself (HTTP 403 or no answer). Any other status, including the 404 its root
+# returns, means direct access works. Needs wget and sed (busybox has both).
+# wget exits non-zero on every outcome that matters here (403, 404, no
+# answer), and job scripts run with errexit and pipefail, so its status is
+# discarded and only the HTTP status line it printed is used.
+.buf-egress:
+  before_script:
+    - |
+      if [ -n "${BUF_PROXY:-}" ]; then
+        BUF_STATUS=$( { wget -q -S -T 10 -O /dev/null https://api.buf.build/ 2>&1 || true; } | sed -n 's/^ *HTTP\/[0-9.]* \([0-9]*\).*/\1/p' | tail -1)
+        if [ -n "$BUF_STATUS" ] && [ "$BUF_STATUS" != 403 ]; then
+          echo "api.buf.build reachable directly (HTTP $BUF_STATUS); not using BUF_PROXY"
+          unset BUF_PROXY
+        else
+          echo "api.buf.build blocked or unreachable directly (${BUF_STATUS:-no response}); using BUF_PROXY"
+        fi
+      fi
+
+# Authenticate git to gitlab.com so `go mod download` can fetch the private
+# module tss-lib-private, and export GO_PRIVATE_GIT_CREDENTIAL for docker
+# builds. Prefers the TSS_LIB_PRIVATE_READ_TOKEN CI/CD variable over
+# CI_JOB_TOKEN, which only works when the pipeline user can read tss-lib-private.
+# Include with `!reference [.go-private-auth, before_script]` in any job that
+# resolves Go modules; jobs that build in dind also set
+# GO_PRIVATE_AUTH_REQUIRED=1 to fail fast when no credential works. Needs git.
+.go-private-auth:
+  before_script:
+    - . ./scripts/ci-go-private-auth.sh
+
+# Content-derived mtimes for the checkout (scripts/ci-stable-mtimes.sh), so
+# go test reuses cached results for packages whose code and test inputs did
+# not change; a fresh clone otherwise invalidates every package that reads a
+# file. Include with `!reference [.stable-mtimes, before_script]` in jobs that
+# run go test.
+.stable-mtimes:
+  before_script:
+    - ./scripts/ci-stable-mtimes.sh
+
+# Every job except the sim and the image builds runs on a runner tagged
+# `small`, with small slots (today one: hedwig-small). The project had 7 slots
+# on 2026-09-30 (Finland capped at 4, hedwig 3), and sims held 2-4 of them for
+# 30-45 min each, so 1-5 min gate jobs queued 8-29 min each, one after another. A small slot is 6 CPU / 24 GiB (lint
+# and the race tests need the memory) with a 4 CPU / 8 GiB dind service for
+# generate and the proto jobs. test-simulation, the build jobs and the image
+# mirror stay untagged and keep the sim-sized slots on Finland and hedwig.
+.small-runner:
+  tags:
+    - $SMALL_RUNNER_TAG
+
+# What test-simulation and test-regression wait for. On 2026-09-15..29 these
+# jobs caught 116 of the 122 pipelines that failed a check before the sim
+# (lint 40, generate 39, proto 37, unit-tests 14); in 33 of them lint was the
+# only failing check. With no trunk lock, lint starts with the pipeline and
+# takes about as long as unit-tests, so gating on it costs little and keeps a
+# lint-only failure from spending a sim. `optional` covers pipelines where
+# rules leave a job out (lint on deployment branches, unit-tests on some merge
+# trains). No artifacts are needed from them.
+.long-test-gate:
+  needs:
+    - job: lint
+      optional: true
+      artifacts: false
+    - job: generate
+      optional: true
+      artifacts: false
+    - job: proto-check-formatting
+      optional: true
+      artifacts: false
+    - job: proto-lint
+      optional: true
+      artifacts: false
+    - job: proto-check-breaking
+      optional: true
+      artifacts: false
+    - job: unit-tests
+      optional: true
+      artifacts: false
+    - job: test-mainnet-monero
+      optional: true
+      artifacts: false
+    - job: test-simulation-unit
+      optional: true
+      artifacts: false
+
+# Install $PKGS from the distro mirror. A DNS blip on the runner ("Temporary
+# failure resolving 'deb.debian.org'") only warns in `apt-get update` and then
+# fails the install as a script error, so retry and exit 75 if the mirror stays
+# unreachable. Include with `!reference [.pkg-install, before_script]`.
+.pkg-install:
+  before_script:
+    - |
+      for i in 1 2 3; do
+        if command -v apk >/dev/null; then
+          apk add --no-cache $PKGS && break
+        else
+          apt-get update && apt-get install -y --no-install-recommends $PKGS && break
+        fi
+        if [ "$i" = 3 ]; then
+          echo "package mirror unreachable, treating as an infrastructure failure"
+          exit 75
+        fi
+        sleep 15
+      done
+
+# Docker CLI, compose and buildx for a dind job on a Debian image, pinned to the
+# versions docker:28.5.2 ships, from Docker's apt repository (not Docker Hub).
+# Include before .wait-for-dind; exits 75 if the repository stays unreachable.
+.docker-cli-apt:
+  before_script:
+    - |
+      . /etc/os-release
+      install -m 0755 -d /etc/apt/keyrings
+      echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $VERSION_CODENAME stable" \
+        > /etc/apt/sources.list.d/docker.list
+      for i in 1 2 3; do
+        curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc &&
+          apt-get update &&
+          apt-get install -y --no-install-recommends $PKGS \
+            docker-ce-cli="5:28.5.2-1~debian.$VERSION_ID~$VERSION_CODENAME" \
+            docker-compose-plugin="2.40.3-1~debian.$VERSION_ID~$VERSION_CODENAME" \
+            docker-buildx-plugin="0.29.1-1~debian.$VERSION_ID~$VERSION_CODENAME" && break
+        if [ "$i" = 3 ]; then
+          echo "Docker apt repository unreachable, treating as an infrastructure failure"
+          exit 75
+        fi
+        sleep 15
+      done
+
+# Jobs start from `needs:`, not from stage order. With stage order the
+# simulation started a median 27 min after the pipeline (p90 117 min), held back
+# by whichever protobuf or test job finished last. Checks that need nothing
+# start at once. test-simulation and test-regression wait only for the checks
+# that catch most bad branches (.long-test-gate), so a branch that fails those
+# does not also spend runner time on a sim. The build jobs keep their existing
+# stage order and publication rules: `build` comes before `long-test`, and the
+# build rules use `when: always`, so images do not wait for the sim, regression
+# or a failed check.
+stages:
+  - .pre
+  - fork
+  - protobuf
+  - test
+  - build
+  - long-test
+
+# Fork MR validation job
+# This job runs for all fork MRs and implements two main functions:
+# 1. Skip CI validation if only documentation/config text files are changed
+# 2. Validate that non-text changes have successful CI in the source project
+#
+# This consolidates the logic that was previously split between text_files_check
+# and fork jobs, fixing a timing issue where GitLab CI rule evaluation happened
+# before dotenv artifacts were available.
+fork:
+  tags: !reference [.small-runner, tags]
+  stage: fork
+  rules:
+    - if: $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH != $CI_MERGE_REQUEST_PROJECT_PATH
+      when: always
+  variables:
+    PKGS: git jq
+    GIT_DEPTH: "0"
+  before_script:
+    - !reference [.pkg-install, before_script]
+  script:
+    - |
+      # First, check if only text files are changed in this fork MR
+      echo "Checking if only text files are changed..."
+
+      # Fetch the target branch to compare
+      git fetch origin $CI_MERGE_REQUEST_TARGET_BRANCH_NAME
+
+      # Get list of changed files in the merge request
+      CHANGED_FILES=$(git diff --name-only origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME...HEAD)
+      echo "Changed files:"
+      echo "$CHANGED_FILES"
+
+      # Check if all changed files are text files (md, json, yaml, yml)
+      # Exclude specific files that are not considered text-only changes
+      EXCLUDED_FILES=".gitlab-ci.yml .trunk/trunk.yaml .trunk/configs/analyzers.yml .trunk/configs/.golangci.yaml .trunk/configs/.markdownlint.yaml .trunk/configs/.yamllint.yaml build/docker/docker-compose.yml build/docker/docker-compose.xmr-chainnet.yml build/docker/docker-compose.xmr-stagenet.yml config/default.yaml openapi/openapi.yaml"
+      TEXT_ONLY=true
+      if [ -n "$CHANGED_FILES" ]; then
+        for file in $CHANGED_FILES; do
+          if echo "$EXCLUDED_FILES" | grep -q "$file" || ! echo "$file" | grep -q '\.\(md\|json\|yaml\|yml\)$'; then
+            echo "Non-text file found: $file"
+            TEXT_ONLY=false
+            break
+          fi
+        done
+      else
+        # No files changed, consider it as non-text
+        TEXT_ONLY=false
+      fi
+
+      echo "Detected text files only: $TEXT_ONLY"
+
+      # If only text files are changed, skip the fork validation
+      if [ "$TEXT_ONLY" = "true" ]; then
+        echo "Only text files detected in fork MR. Skipping fork validation."
+        echo "Fork MR with text-only changes is allowed to proceed without CI validation."
+        exit 0
+      fi
+
+      # Continue with fork validation for non-text changes
+      echo "Non-text files detected. Proceeding with fork validation..."
+      echo Project ID: $CI_PROJECT_ID
+      echo Merge project ID: $CI_MERGE_REQUEST_PROJECT_ID
+      COMMIT_SHA=${CI_MERGE_REQUEST_SOURCE_BRANCH_SHA:-$CI_COMMIT_SHA}
+      echo Commit SHA: $COMMIT_SHA
+      if ! curl https://gitlab.com/api/v4/projects/$CI_MERGE_REQUEST_PROJECT_ID/pipelines?sha=$COMMIT_SHA | tee /dev/stderr | jq -e '.[]|select(.status=="success")'; then
+        echo
+        echo
+        echo '1. Ensure the following passes locally: `make generate lint test test-regression test-simulation`'
+        echo '2. Have a contributor run `make gitlab-trigger-ci`.'
+        echo '3. Re-run this job.'
+        exit 1
+      fi
+
+generate:
+  tags: !reference [.small-runner, tags]
+  rules: &rules
+    - if: $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH != $CI_MERGE_REQUEST_PROJECT_PATH
+      when: never
+    - if: $CI == "true"
+      when: on_success
+  # buf resolves BSR deps at job runtime and intermittently 403s under rate
+  # limiting; without this a transient window blocks the whole pipeline, and
+  # merge-train jobs cannot be retried by hand.
+  retry: &buf_retry
+    max: 2
+    when:
+      - runner_system_failure
+      - runner_external_dependency_failure
+      - runner_interrupted
+      - api_failure
+      - stuck_pending_with_matching_runners
+      - no_updates_running
+      - scheduler_failure
+      - unknown_failure
+      - data_integrity_failure
+      - script_failure
+  stage: protobuf
+  needs: []
+  <<: *use_dind
+  before_script:
+    - !reference [.wait-for-dind, before_script]
+    - !reference [.go-private-auth, before_script]
+    - !reference [.dind-registries, before_script]
+    - !reference [.proto-builder-image, before_script]
+    - !reference [.buf-egress, before_script]
+  script:
+    - |
+      export PATH="$PATH:/root/go/bin"
+      make generate
+      ./scripts/lint-generated.bash
+
+unit-tests:
+  tags: !reference [.small-runner, tags]
+  variables:
+    PKGS: python3
+  rules:
+    - if: '$CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" && $CI_MERGE_REQUEST_TARGET_BRANCH_SHA == $CI_MERGE_REQUEST_DIFF_BASE_SHA'
+      when: never
+    - *rules
+  stage: test
+  needs: []
+  coverage: /total:\s+\(statements\)\s+(\d+.\d+\%)/
+  before_script:
+    - !reference [.pkg-install, before_script]
+    - !reference [.go-private-auth, before_script]
+    - !reference [.stable-mtimes, before_script]
+    - go install github.com/boumenot/gocover-cobertura@v1.4.0
+    - go install gotest.tools/gotestsum@v1.13.0
+  script:
+    # Fails if a *_test.go file is compiled by no CI test configuration.
+    - python3 scripts/test-quality-inventory.py --check-selection --output test-quality-reports/root-mocknet/source-inventory.json
+    - make test-coverage-sum
+    - |
+      if [ -n "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" ] && ! git cat-file -e "${CI_MERGE_REQUEST_DIFF_BASE_SHA}^{commit}" 2>/dev/null; then
+        timeout 30 git fetch --no-tags --depth=1 origin "$CI_MERGE_REQUEST_DIFF_BASE_SHA" || true
+      fi
+      if [ -n "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" ] && git cat-file -e "${CI_MERGE_REQUEST_DIFF_BASE_SHA}^{commit}" 2>/dev/null; then
+        python3 scripts/test-quality-fetch-baseline.py test-quality-reports/root-mocknet/baseline-coverage.txt
+        baseline_arg=
+        if [ -f test-quality-reports/root-mocknet/baseline-coverage.txt ]; then
+          baseline_arg='--baseline-profile test-quality-reports/root-mocknet/baseline-coverage.txt'
+        fi
+        python3 scripts/test-quality-coverage.py --profile coverage.txt --base-ref "$CI_MERGE_REQUEST_DIFF_BASE_SHA" $baseline_arg --output test-quality-reports/root-mocknet/changed-coverage.json
+      else
+        mkdir -p test-quality-reports/root-mocknet
+        echo '{"baseline_available":false,"reason":"MR base commit unavailable; changed coverage comparison not run"}' > test-quality-reports/root-mocknet/changed-coverage.json
+      fi
+  artifacts:
+    when: always
+    reports:
+      junit:
+        - report.xml
+        - test-quality-reports/network-*/junit.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+    paths:
+      - coverage*
+      - report.xml
+      - network-specific.log
+      - test-quality-reports/root-mocknet/
+      - test-quality-reports/network-*/
+
+# The fail-closed Monero daemon check skips in the normal mocknet suite.
+test-mainnet-monero:
+  tags: !reference [.small-runner, tags]
+  variables:
+    PKGS: python3
+  rules: *rules
+  stage: test
+  needs: []
+  before_script:
+    - !reference [.pkg-install, before_script]
+    - !reference [.go-private-auth, before_script]
+    - !reference [.stable-mtimes, before_script]
+  script:
+    - make test-quality-mainnet
+  artifacts:
+    when: always
+    reports:
+      junit: test-quality-reports/root-mainnet-monero/junit.xml
+    paths:
+      - test-quality-reports/root-mainnet-monero/
+
+# The tests in `make test-utxo-daemons` skip in unit-tests and
+# test-simulation-unit because they need a real daemon. Here each daemon is
+# fresh and owned by this job, so the tests cannot spend funds a simulation
+# needs. zebrad is copied out of the mocknet Zebra image, so the ZEC signing
+# tests validate against the same official binary mocknet runs. The default
+# trixie Go image is required: zebrad 8.0.0 links against trixie's glibc, which
+# rules out the Alpine tools image.
+test-utxo-daemons:
+  tags: !reference [.small-runner, tags]
+  rules:
+    - if: '$CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" && $CI_MERGE_REQUEST_TARGET_BRANCH_SHA == $CI_MERGE_REQUEST_DIFF_BASE_SHA'
+      when: never
+    - *rules
+  stage: test
+  needs: []
+  timeout: 30m
+  variables:
+    PKGS: python3 docker-cli
+    # Not ZEBRA_*: zebrad reads ZEBRA_<FIELD> env vars as config overrides, and
+    # the signing tests' zebrad inherits the job environment, so ZEBRA_IMAGE
+    # makes it reject the unknown config field `image`.
+    ZEC_IMAGE: zfnd/zebra:8.0.0
+    DOGE_IMAGE: registry.gitlab.com/thorchain/devops/node-launcher:dogecoin-daemon-1.14.9
+  services:
+    - docker:28.5.2-dind
+  before_script:
+    - !reference [.pkg-install, before_script]
+    - !reference [.wait-for-dind, before_script]
+    - !reference [.go-private-auth, before_script]
+    - !reference [.stable-mtimes, before_script]
+    - !reference [.dind-registries, before_script]
+  script:
+    # .dind-registries probes the mirror with buildx, which docker-cli lacks,
+    # so try the dependency proxy with a plain pull before Docker Hub.
+    - |
+      if [ -n "${CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX:-}" ] &&
+         docker pull -q "$CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX/$ZEC_IMAGE"; then
+        ZEC_IMAGE="$CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX/$ZEC_IMAGE"
+      else
+        docker pull -q "$ZEC_IMAGE" || exit 75
+      fi
+      docker pull -q "$DOGE_IMAGE" || exit 75
+    - |
+      zebra=$(docker create "$ZEC_IMAGE")
+      docker cp "$zebra:/usr/local/bin/zebrad" /usr/local/bin/zebrad
+      docker rm "$zebra"
+      zebrad --version
+    # The same images, entrypoints and settings as the mocknet compose services.
+    - |
+      mocknet="$CI_PROJECT_DIR/build/docker/mocknet"
+      docker run -d --name dogecoin --user root -p 18332:18332 -v "$mocknet:/mocknet" \
+        -e BLOCK_TIME=1 -e DOGE_MASTER_ADDR=mnaioCtEGdw6bd6rWJ13Mbre1kN5rPa2Mo \
+        --entrypoint /mocknet/dogecoin-entrypoint.sh "$DOGE_IMAGE"
+      docker run -d --name zcash -p 18232:18232 -e BLOCK_TIME=1 \
+        -v "$mocknet/zcash/zebrad.toml:/etc/zebrad.toml" -v "$mocknet/zcash/entrypoint.sh:/etc/entrypoint.sh" \
+        --entrypoint /etc/entrypoint.sh "$ZEC_IMAGE"
+    # Wait for the initial blocks each entrypoint mines to the master address.
+    - |
+      height() {
+        curl -s --max-time 5 "$@" -H 'Content-Type: application/json' \
+          -d '{"jsonrpc":"1.0","id":1,"method":"getblockcount","params":[]}' |
+          python3 -c 'import json, sys; print(json.load(sys.stdin)["result"])' 2>/dev/null || echo 0
+      }
+      for i in $(seq 1 150); do
+        doge=$(height --user thorchain:password http://docker:18332/)
+        zec=$(height http://docker:18232/)
+        [ "$doge" -ge 1000 ] && [ "$zec" -gt 400 ] && break
+        if [ "$i" = 150 ]; then
+          echo "daemons not ready after 5 minutes: dogecoin=$doge zcash=$zec"
+          exit 1
+        fi
+        sleep 2
+      done
+      echo "dogecoin height $doge, zcash height $zec"
+    - |
+      export ZEC_DAEMON=/usr/local/bin/zebrad
+      export DOGE_SIM_INTEGRATION_RPC_URL=http://thorchain:password@docker:18332
+      export ZEC_SIM_INTEGRATION_RPC_URL=http://docker:18232
+      make test-utxo-daemons
+  after_script:
+    - |
+      if [ "$CI_JOB_STATUS" != "success" ]; then
+        mkdir -p logs
+        docker logs dogecoin > logs/dogecoin.log 2>&1 || true
+        docker logs zcash > logs/zcash.log 2>&1 || true
+      fi
+  artifacts:
+    when: always
+    reports:
+      junit:
+        - test-quality-reports/utxo-daemons-zebra/junit.xml
+        - test-quality-reports/utxo-daemons-zebra-signer/junit.xml
+        - test-quality-reports/utxo-daemons-simulation/junit.xml
+    paths:
+      - test-quality-reports/utxo-daemons-*/
+      - logs/
+
+# The simulation directory has its own go.mod and is not reached by root ./....
+test-simulation-unit:
+  tags: !reference [.small-runner, tags]
+  rules: *rules
+  stage: test
+  needs: []
+  variables:
+    PKGS: python3 util-linux
+  before_script:
+    - !reference [.pkg-install, before_script]
+    - !reference [.go-private-auth, before_script]
+    - !reference [.stable-mtimes, before_script]
+  script:
+    - scripts/test-simulation-unit.sh test-quality-reports/simulation-unit.jsonl
+  artifacts:
+    when: always
+    paths:
+      - test-quality-reports/simulation-unit.jsonl
+
+test-mocknet-scripts:
+  tags: !reference [.small-runner, tags]
+  rules:
+    - if: '$CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" && $CI_MERGE_REQUEST_TARGET_BRANCH_SHA == $CI_MERGE_REQUEST_DIFF_BASE_SHA'
+      when: never
+    - *rules
+  stage: test
+  needs: []
+  image: $CI_TOOLS_IMAGE
+  script:
+    - python3 -m unittest discover -s build/scripts/tests -v
+    - python3 -m unittest discover -s scripts/tests -p 'test_*_test.py' -v
+
+# Fails an MR that deletes a test file or regression suite, leaves a test file
+# with fewer tests, or changes a regression golden (other than adding one with
+# a new suite), until a human adds the goldens-reviewed label (rules in
+# scripts/test-integrity-guard.py). Branches have gone green by agreeing with a
+# bug: !4459 deleted a unit test case, then a bot commit deleted the regression
+# exports and blocks that caught the same funds-level bug, test-regression
+# wrote new ones and passed, and auto-merge was switched on; !4602 rewrote 134
+# goldens, a consensus-visible change with no version gate, and nobody flagged
+# it. Of the 279 MRs merged 2026-04-19..10-17 it would have stopped 44 (16%):
+# 37 for goldens, 9 for test files left with fewer tests, 5 for deleted test
+# files, 1 for a deleted suite. It reads the MR's own diff, never the merged
+# result, so develop's own golden updates do not trip it.
+# It runs in .post with no `needs`, so it starts after every other job: any
+# failed job cancels the pipeline (workflow auto_cancel), and running last
+# lets a tripped MR still get its lint, unit, regression and simulation
+# results. That adds about a minute to the end of the pipeline. GitLab reads
+# labels when it creates a pipeline, merge train ones included, so the label
+# takes effect in the next pipeline. Unlike the jobs on *rules it also runs on
+# fork MRs: it needs no credentials, and the branch pipeline
+# `make gitlab-trigger-ci` starts for a fork is not an MR pipeline.
+# After the guard, scripts/golden-diff-summary.py prints the golden changes
+# grouped by JSON field, most surprising first (many values collapsing to one,
+# zeroed, sign or case flips), and saves it as the "golden diff summary"
+# artifact, because a reviewer asked to add goldens-reviewed otherwise faces
+# thousands of lines of JSON: !4140 regenerated 170 streaming_swap_count values
+# to "1" and was approved (fixed by !4394). The summary never changes the
+# job's result; the guard's exit code does.
+test-integrity:
+  tags: !reference [.small-runner, tags]
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+  stage: .post
+  image: alpine:3.21
+  variables:
+    PKGS: git python3
+  before_script:
+    - !reference [.pkg-install, before_script]
+  script:
+    - status=0; python3 scripts/test-integrity-guard.py || status=$?
+    - python3 scripts/golden-diff-summary.py --summary golden-diff-summary.md --detail golden-diff-detail.md || echo "golden-diff-summary failed; it does not change this job's result"
+    - exit $status
+  artifacts:
+    when: always
+    expose_as: golden diff summary
+    paths:
+      - golden-diff-summary.md
+      - golden-diff-detail.md
+
+# Fails a bug-fix MR (by title, a fix: commit, or the bug, security or
+# caused-mainnet-issue label) that changes Go code unless one of the tests it
+# adds or changes passes at its head and fails with the fix taken out, until a
+# human adds the no-repro-test label (rules in scripts/fix-repro-guard.py).
+# 67 of 322 fixes on develop in 2024-11..2026-11 repaired an earlier fix, and
+# "has a test" did not mean "has a test that fails without the fix": !3266's
+# test used a 3-member vault, where simple and super majority are both 2, and
+# the bug became the !4481 double spend. It runs only the changed tests, only
+# in the packages they live in, and stops at the first package that shows the
+# fix. A non-fix MR costs the usual Go job setup and a few seconds of Python;
+# !5117's gocheck repro in x/thorchain took 1.5 min on a workstation. Merge trains
+# skip it: the result depends only on the MR's own diff, which the MR pipeline
+# already checked. Labels are read when the pipeline is created. It runs in MR
+# pipelines and in the branch pipeline scripts/gitlab-trigger-ci.sh starts for
+# a fork MR (trigger-ci-mr-<iid>-*), where the guard reads the MR's title and
+# labels from the API because that pipeline has no MR variables.
+fix-repro:
+  tags: !reference [.small-runner, tags]
+  rules:
+    - if: '$CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"'
+      when: never
+    - if: $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH != $CI_MERGE_REQUEST_PROJECT_PATH
+      when: never
+    - if: $CI_MERGE_REQUEST_IID
+    - if: $CI_COMMIT_REF_NAME =~ /^trigger-ci-mr-[0-9]+-/
+  stage: test
+  needs: []
+  # The default Debian golang image (not the Alpine tools image): the tests
+  # need cgo with glibc, as in unit-tests, and it already ships python3.
+  timeout: 45m
+  before_script:
+    - !reference [.go-private-auth, before_script]
+    - !reference [.stable-mtimes, before_script]
+  script:
+    - python3 scripts/fix-repro-guard.py
+
+xmr-e2e-gates:
+  tags: !reference [.small-runner, tags]
+  rules:
+    - if: '$CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" && $CI_MERGE_REQUEST_TARGET_BRANCH_SHA == $CI_MERGE_REQUEST_DIFF_BASE_SHA'
+      when: never
+    - *rules
+  stage: test
+  needs: []
+  before_script:
+    - !reference [.go-private-auth, before_script]
+    - !reference [.stable-mtimes, before_script]
+  script:
+    - make test-xmr-e2e
+
+xmr-compose-contract:
+  tags: !reference [.small-runner, tags]
+  rules:
+    - if: '$CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" && $CI_MERGE_REQUEST_TARGET_BRANCH_SHA == $CI_MERGE_REQUEST_DIFF_BASE_SHA'
+      when: never
+    - *rules
+  stage: test
+  needs: []
+  image: docker:28.5.2
+  variables:
+    DOCKER_HOST: ""
+    DOCKER_TLS_CERTDIR: ""
+    DOCKER_TLS_VERIFY: ""
+    DOCKER_CERT_PATH: ""
+  before_script:
+    - apk -U add bash make python3 wget
+    - |
+      PLUGIN="$HOME/.docker/cli-plugins/docker-compose"
+      mkdir -p "$(dirname "$PLUGIN")"
+      wget -q https://github.com/docker/compose/releases/download/v2.28.1/docker-compose-linux-x86_64 -O "$PLUGIN"
+      echo "5b480d4f9e3517b375f0fbb781b39c63cec934f44b13c43b8f1d0f22bf6de8c3  $PLUGIN" | sha256sum -c -
+      chmod +x "$PLUGIN"
+  script:
+    - make test-xmr-readiness-config
+
+lint:
+  tags: !reference [.small-runner, tags]
+  rules:
+    - if: $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH != $CI_MERGE_REQUEST_PROJECT_PATH
+      when: never
+    - if: $CI_COMMIT_BRANCH == "stagenet"
+      when: never
+    - if: $CI_COMMIT_BRANCH == "chainnet"
+      when: never
+    - if: $CI_COMMIT_BRANCH == "mainnet"
+      when: never
+    - if: $CI == "true"
+      when: on_success
+  stage: test
+  needs: []
+  # No resource_group: concurrent runs share /trunk-cache safely once it is warm
+  # (4 at once on one cache, 4/4 clean), and scripts/trunk-ci.sh retries the
+  # tool install race a cold cache can hit. The old global lock made lint wait
+  # 25 min at p75 and 64 at p90 (2026-09-22..29), and did not prevent the trunk
+  # internal errors it was added for: all 20 that week ran with no other lint.
+  # make lint-ci checks the whole tree rather than a diff against the merge
+  # base, so the job keeps the shallow clone (the full one cost 44s at p50 and
+  # 148s at p90); lint-tokens.bash fetches develop's tip for its comparison.
+  variables:
+    XDG_CACHE_HOME: /trunk-cache
+    PKGS: jq
+  before_script:
+    - !reference [.pkg-install, before_script]
+    - !reference [.go-private-auth, before_script]
+  script:
+    - make lint-ci
+
+proto-check-formatting:
+  tags: !reference [.small-runner, tags]
+  rules: *rules
+  stage: protobuf
+  needs: []
+  <<: *use_dind
+  before_script:
+    - !reference [.wait-for-dind, before_script]
+    - !reference [.proto-builder-image, before_script]
+  script:
+    - make proto-format-check
+
+proto-lint:
+  tags: !reference [.small-runner, tags]
+  rules: *rules
+  retry: *buf_retry
+  stage: protobuf
+  needs: []
+  <<: *use_dind
+  before_script:
+    - !reference [.wait-for-dind, before_script]
+    - !reference [.proto-builder-image, before_script]
+    - !reference [.buf-egress, before_script]
+  script:
+    - make proto-lint
+
+proto-check-breaking:
+  tags: !reference [.small-runner, tags]
+  # Compare MR protos with their target branch; other runs compare with develop.
+  # The long-lived deployment branches (mainnet/stagenet/chainnet) intentionally
+  # lag develop's schema and will report upstream-only additions as "deletions".
+  # On those branches the result is informational, not gating; on MRs and
+  # develop itself the check must block.
+  rules:
+    - if: $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH != $CI_MERGE_REQUEST_PROJECT_PATH
+      when: never
+    - if: $CI_COMMIT_BRANCH =~ /^(mainnet|stagenet|chainnet)$/
+      when: on_success
+      allow_failure: true
+    - if: $CI == "true"
+      when: on_success
+  retry: *buf_retry
+  stage: protobuf
+  needs: []
+  <<: *use_dind
+  before_script:
+    - !reference [.wait-for-dind, before_script]
+    - !reference [.proto-builder-image, before_script]
+    - !reference [.buf-egress, before_script]
+  script:
+    - make proto-check-breaking
+
+build-thornode:
+  rules: &build-thornode-rules
+    - if: $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH != $CI_MERGE_REQUEST_PROJECT_PATH
+      when: never
+    - if: $CI_COMMIT_BRANCH == "develop"
+      when: always
+    - if: $CI_COMMIT_BRANCH == "stagenet"
+      when: always
+    - if: $CI_COMMIT_BRANCH == "chainnet"
+      when: always
+    - if: $CI_COMMIT_BRANCH == "mainnet"
+      when: always
+  stage: build
+  <<: *use_dind
+  variables:
+    GO_PRIVATE_AUTH_REQUIRED: "1"
+  before_script:
+    - !reference [.wait-for-dind, before_script]
+    - !reference [.go-private-auth, before_script]
+    - !reference [.dind-registries, before_script]
+    - make docker-gitlab-login
+  script:
+    - make docker-gitlab-build
+    - make docker-gitlab-push
+    # also push mocknet from develop
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "develop" ]; then
+        BUILDTAG=mocknet BRANCH=mocknet make docker-gitlab-build
+        BUILDTAG=mocknet BRANCH=mocknet make docker-gitlab-push
+      fi
+
+chain-evm:
+  tags: !reference [.small-runner, tags]
+  rules:
+    - changes:
+        paths:
+          - chain/evm/**/*
+  stage: test
+  needs: []
+  image: node:18
+  script:
+    - cd chain/evm/
+    - yarn install --non-interactive
+    - yarn hardhat test
+
+go-tss:
+  tags: !reference [.small-runner, tags]
+  variables:
+    PKGS: python3
+  rules:
+    # Keeps honest fork MRs from running with tss-lib-private credentials. It is
+    # not a security boundary: a fork MR pipeline a maintainer runs in this
+    # project uses the fork's .gitlab-ci.yml and receives every unprotected
+    # project variable, so review the fork's diff before running it.
+    - if: $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH != $CI_MERGE_REQUEST_PROJECT_PATH
+      when: never
+    - changes:
+        paths:
+          - bifrost/tss/go-tss/**/*
+          - bifrost/tss/*.go
+          - bifrost/tss/curvelock/**/*
+          - bifrost/p2p/**/*
+          - bifrost/metrics/**/*
+          - common/**/*
+          - constants/**/*
+          - crypto/**/*
+          - x/thorchain/ebifrost/**/*
+          - x/thorchain/types/**/*
+          # go-tss is excluded from unit-tests (TEST_PATHS), so a tss-lib bump in
+          # go.mod would otherwise run no TSS tests at all.
+          - go.mod
+          - go.sum
+  stage: test
+  timeout: 1h
+  needs: []
+  before_script:
+    - !reference [.pkg-install, before_script]
+    - !reference [.go-private-auth, before_script]
+    - !reference [.stable-mtimes, before_script]
+  script:
+    - make test-go-tss
+  artifacts:
+    when: always
+    reports:
+      junit: test-quality-reports/root-mocknet-go-tss/junit.xml
+    paths:
+      - test-quality-reports/root-mocknet-go-tss/
+
+# Loads the keysign fixtures, written by an ungarbled keygen like every keyshare
+# on a node today, through a garbled bifrost's keyshare loader. The simulation
+# cannot catch a LocalPartySaveData that garble renamed, because garbled keygen
+# writes the keyshares that garbled keysign reads back there.
+check-garble-keyshares:
+  tags: !reference [.small-runner, tags]
+  rules: *rules
+  stage: test
+  needs: []
+  variables:
+    GARBLE: "1"
+  before_script:
+    - !reference [.go-private-auth, before_script]
+  script:
+    - make check-garble-keyshares
+
+# Boots the garbled thornode that release images ship (build/docker/Dockerfile
+# defaults to GARBLE=1) through the regression suites, so a packaging regression
+# that stops a garbled node from starting — e.g. an ldflag the release build
+# does not set, which leaves the wasmvm version check failing "wasmvm module not
+# exist" — fails CI instead of shipping. The non-garbled test-regression owns
+# golden validation; this job overrides the script to build and boot only.
+test-regression-garble:
+  extends: test-regression
+  variables:
+    GARBLE: "1"
+  script:
+    - make _build-test-regression
+    - make _test-regression UID=0 GID=0
+
+pages:
+  rules:
+    - if: $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH != $CI_MERGE_REQUEST_PROJECT_PATH
+      when: never
+    - if: $CI_COMMIT_BRANCH == "develop"
+      when: always
+  stage: build
+  image: rust:1.99.1
+  artifacts:
+    paths:
+      - public
+  script:
+    - make docs-generate
+
+# The MR widget's "View app" button. huginn's visual-review service builds a
+# review page for every open non-draft MR and publishes it to Cloudflare Pages
+# at this URL (it also keeps the link at the top of the MR description). This
+# job only records the deployment GitLab needs to show the button: no secrets,
+# no checkout. The page appears a few minutes to an hour after a new head.
+visual-review:
+  tags: !reference [.small-runner, tags]
+  stage: test
+  needs: []
+  rules:
+    - if: $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH != $CI_MERGE_REQUEST_PROJECT_PATH
+      when: never
+    - if: $CI_MERGE_REQUEST_IID
+  allow_failure: true
+  variables:
+    GIT_STRATEGY: none
+  environment:
+    name: review/mr-$CI_MERGE_REQUEST_IID
+    url: https://mr-$CI_MERGE_REQUEST_IID.thorchain-mr-reviews.pages.dev
+    deployment_tier: development
+    auto_stop_in: 2 weeks
+  script:
+    - echo "Visual review page at $CI_ENVIRONMENT_URL"
+
+# Copy third-party images the dind jobs pull into this project's registry,
+# registry to registry with `docker buildx imagetools`, so no dind daemon is
+# involved. Running on protected branches only is not a registry ACL: any
+# Developer's CI_JOB_TOKEN can push here too. So the copy is taken by the
+# pinned digest, consumers pull by that digest, and a tag that points anywhere
+# else is re-pointed.
+mirror-ci-images:
+  rules:
+    - if: $CI_COMMIT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"
+  stage: build
+  needs: []
+  # consumers fall back to the upstream registry, so a failed copy only
+  # costs reliability until the next protected pipeline
+  allow_failure: true
+  image: docker:28.5.2
+  variables:
+    DOCKER_HOST: ""
+    DOCKER_TLS_VERIFY: ""
+    DOCKER_CERT_PATH: ""
+  script:
+    - mkdir -p ~/.docker
+    - |
+      printf '{"auths":{"%s":{"auth":"%s"}}}' "$CI_REGISTRY" \
+        "$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')" > ~/.docker/config.json
+    - |
+      # mirror <source repo> <dest repo> <tag> <digest>
+      mirror() {
+        _have=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$2:$3" 2>/dev/null || true)
+        if [ "$_have" = "$4" ]; then
+          echo "$2:$3 already mirrored at $4"
+          return
+        fi
+        [ -z "$_have" ] || echo "$2:$3 is $_have, not $4; re-pointing it"
+        docker buildx imagetools create --tag "$2:$3" "$1:$3@$4"
+      }
+      PROTO_VER=$(sed -n 's/^protoVer=//p' Makefile)
+      PROTO_DIGEST=$(sed -n 's/^protoDigest=//p' Makefile)
+      mirror ghcr.io/cosmos/proto-builder "$CI_REGISTRY_IMAGE/ci/proto-builder" "$PROTO_VER" "$PROTO_DIGEST"
+
+# Build the dind jobs' tools image (ci/Dockerfile.ci-tools) when a push to the
+# default branch changes its Dockerfile, or on demand from a web pipeline on a
+# protected branch. Only default-branch pushes publish automatically: promoting
+# the same Dockerfile to stagenet or mainnet, and API pipelines (where
+# rules:changes is always true), would otherwise re-run it into the
+# existing-tag error. It refuses to overwrite an existing tag, so a change must
+# bump CI_TOOLS_VERSION. Any Developer's CI_JOB_TOKEN can push to this
+# registry, so jobs must reference the image by the digest this job prints,
+# never by tag alone.
+build-ci-tools-image:
+  rules:
+    - if: $CI_COMMIT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true" && $CI_PIPELINE_SOURCE == "web"
+      when: manual
+      allow_failure: true
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"
+      changes:
+        - ci/Dockerfile.ci-tools
+  stage: build
+  needs: []
+  <<: *use_dind
+  # the plain docker image, so a broken or missing tools image can be rebuilt
+  image: docker:28.5.2
+  before_script:
+    - !reference [.wait-for-dind, before_script]
+    - !reference [.dind-registries, before_script]
+    - echo "$CI_REGISTRY_PASSWORD" | docker login "$CI_REGISTRY" -u "$CI_REGISTRY_USER" --password-stdin
+  script:
+    - |
+      VERSION=$(sed -n 's/^ENV CI_TOOLS_VERSION=//p' ci/Dockerfile.ci-tools)
+      IMAGE="$CI_REGISTRY_IMAGE/ci/tools:$VERSION"
+      if docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
+        echo "$IMAGE already exists; bump CI_TOOLS_VERSION in ci/Dockerfile.ci-tools to publish a change."
+        exit 1
+      fi
+      docker build --pull --build-arg DOCKER_MIRROR -t "$IMAGE" - <ci/Dockerfile.ci-tools
+      docker run --rm --entrypoint sh "$IMAGE" -c \
+        'docker compose version && docker buildx version && go version && make --version && git --version && jq --version && python3 --version && protoc --version && bash --version'
+      docker push "$IMAGE"
+      echo "Pin jobs to: $(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")"
+
+build-thorscan:
+  rules: *build-thornode-rules
+  stage: build
+  <<: *use_dind
+  before_script:
+    - !reference [.wait-for-dind, before_script]
+  script:
+    - make thorscan-build
+    - make thorscan-gitlab-push
+
+build-events:
+  rules: *build-thornode-rules
+  stage: build
+  <<: *use_dind
+  variables:
+    GO_PRIVATE_AUTH_REQUIRED: "1"
+  before_script:
+    - !reference [.wait-for-dind, before_script]
+    - !reference [.go-private-auth, before_script]
+  script:
+    - make events-build
+    - make events-gitlab-push
+
+test-simulation:
+  # Run the cluster sim in parallel by default. Override per-pipeline with a
+  # PARALLELISM CI variable; capped at 12 by the sim's user-mnemonic count.
+  # The swap, refund and ragnarok stages keep every slot busy at 4 (95% in
+  # the swap stage), so 8 shortens them by about a third.
+  variables:
+    DOCKER_BUILDKIT: "1"
+    PARALLELISM: "8"
+    PKGS: python3
+  rules:
+    - if: '$CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" && $CI_MERGE_REQUEST_TARGET_BRANCH_SHA == $CI_MERGE_REQUEST_DIFF_BASE_SHA'
+      when: never
+    - *rules
+  timeout: 2h
+  needs: !reference [.long-test-gate, needs]
+  # One retry only. Measured over 2026-09-21..27: a second attempt rescued 24
+  # runs, a third only 5, while 46 chains failed all three attempts (~45m each)
+  # because the failure was real. The retry reuses the recorded seed, so a
+  # failure that passes on retry is still reproducible from seed.txt.
+  retry:
+    max: 1
+    when:
+      - runner_system_failure
+      - runner_external_dependency_failure
+      - runner_interrupted
+      - api_failure
+      - stuck_pending_with_matching_runners
+      - no_updates_running
+      - scheduler_failure
+      - unknown_failure
+      - data_integrity_failure
+      - script_failure
+    exit_codes:
+      - 75
+  stage: long-test
+  # The Go binaries are built here, not in the dind daemon (see
+  # test-simulation-cluster-native in the Makefile), with the runner's warm Go
+  # caches. The image matches the trixie build stage of build/docker/Dockerfile,
+  # so the binaries link against the glibc of the trixie runtime they run on.
+  # The module cache is warm, so like unit-tests this only warns when no
+  # credential can read tss-lib-private.
+  image: golang:1.26.12-trixie
+  services:
+    - docker:28.5.2-dind
+  artifacts:
+    when: always
+    name: $CI_JOB_NAME-$CI_COMMIT_REF_NAME
+    paths:
+      - ./logs/
+      - ./test-quality-reports/simulation-run/
+  environment:
+    name: integration
+  before_script:
+    - !reference [.docker-cli-apt, before_script]
+    - !reference [.wait-for-dind, before_script]
+    - !reference [.go-private-auth, before_script]
+    - !reference [.dind-registries, before_script]
+  script:
+    # This target builds Go binaries in the job container, so it does not
+    # pull the Go builder image checked by .dind-registries. Keep using the
+    # dependency proxy for its Docker base and L1 images when that check fails.
+    - |
+      if [ -z "${DOCKER_MIRROR:-}" ] && [ -n "$CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX" ] &&
+         docker buildx imagetools inspect "${CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX}/ubuntu:24.04" >/dev/null 2>&1; then
+        export DOCKER_MIRROR="${CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX}/"
+      fi
+    # Do not allow an inherited optional-XMR setting to bypass live coverage.
+    - |
+      mkdir -p test-quality-reports/simulation-run
+      # Stable across job retries, distinct across pipelines. The first attempt
+      # can always be reconstructed even if GitLab replaces retry artifacts.
+      export RANDOM_SEED_HEX="${RANDOM_SEED_HEX:-$(printf '%s' "$CI_PIPELINE_ID:$CI_COMMIT_SHA:$CI_JOB_NAME" | sha256sum | cut -d' ' -f1)}"
+      printf '%s\n' "$RANDOM_SEED_HEX" > test-quality-reports/simulation-run/seed.txt
+      make test-simulation-cluster-native TEST_SIMULATION_REQUIRE_XMR=1
+  # Expensive diagnostics are collected only after a failure. The seed artifact
+  # is retained on success too, so a later flake can be reproduced.
+  after_script:
+    - |
+      if [ "$CI_JOB_STATUS" = "success" ]; then
+        echo "test-simulation passed; skipping failure diagnostics"
+        exit 0
+      fi
+    # The events dump reads the chain from docker-thornode-1. When the job failed
+    # before the cluster started (image pull, build, startup), thorscan only adds
+    # "failed to get current height" and the job reads as a thornode outage. Print
+    # the container state instead, which shows a real crash (exit code, OOM).
+    - |
+      running=$(docker inspect -f '{{.State.Running}}' docker-thornode-1 2>/dev/null || true)
+      if [ "$running" = "true" ]; then
+        make test-simulation-events || true
+      else
+        state=$(docker inspect -f 'status={{.State.Status}} exit_code={{.State.ExitCode}} oom_killed={{.State.OOMKilled}}' docker-thornode-1 2>/dev/null) || state="never created"
+        echo "skipping the events dump: docker-thornode-1 is not running ($state); see the script output above for the failure"
+      fi
+    - mkdir -p logs/xmr-debug
+    - docker ps -a >./logs/ps.log 2>&1
+    - |
+      for name in $(docker ps --format '{{.Names}}'); do
+        docker logs "$name" >"./logs/$name.log" 2>&1
+      done
+    - docker inspect docker-xmr-sim-helper-1 > logs/xmr-debug/xmr-sim-helper.inspect.json 2>&1 || true
+    - docker image inspect "$(docker inspect -f '{{.Image}}' docker-xmr-sim-helper-1)" > logs/xmr-debug/xmr-sim-helper.image.json 2>&1 || true
+    - |
+      docker run --rm --network docker_default curlimages/curl:8.11.1 -sv \
+        -H 'Authorization: Bearer xmr-sim-helper-mocknet-token' \
+        http://xmr-sim-helper:8284/ \
+        > logs/xmr-debug/root.txt 2>&1 || true
+    - |
+      docker run --rm --network docker_default curlimages/curl:8.11.1 -sv \
+        -X POST http://xmr-sim-helper:8284/v1/monero/sim/balance \
+        -H 'Authorization: Bearer xmr-sim-helper-mocknet-token' \
+        -H 'Content-Type: application/json' \
+        -d '{"spend_key_hex":"00"}' \
+        > logs/xmr-debug/sim-balance.txt 2>&1 || true
+
+# On demand: the divergent-node cluster scenario. One validator's bifrost gets its
+# own BTC/LTC daemons with a different relay fee and a BASE whitelist without
+# TKN (build/docker/docker-compose.divergence.yml); the divergence stage asserts
+# outbounds are signed, solvency reports agree and nobody is blamed or jailed.
+# Manual and allowed to fail until it has a green history.
+test-simulation-divergence:
+  extends: test-simulation
+  rules:
+    - if: $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH != $CI_MERGE_REQUEST_PROJECT_PATH
+      when: never
+    - if: $CI == "true"
+      when: manual
+      allow_failure: true
+  retry: 0
+  script:
+    - |
+      if [ -z "${DOCKER_MIRROR:-}" ] && [ -n "$CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX" ] &&
+         docker buildx imagetools inspect "${CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX}/ubuntu:24.04" >/dev/null 2>&1; then
+        export DOCKER_MIRROR="${CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX}/"
+      fi
+    - |
+      mkdir -p test-quality-reports/simulation-run
+      export RANDOM_SEED_HEX="${RANDOM_SEED_HEX:-$(printf '%s' "$CI_PIPELINE_ID:$CI_COMMIT_SHA:$CI_JOB_NAME" | sha256sum | cut -d' ' -f1)}"
+      printf '%s\n' "$RANDOM_SEED_HEX" > test-quality-reports/simulation-run/seed.txt
+      make test-simulation-cluster-divergence-native
+
+unit-tests-race-bifrost:
+  tags: !reference [.small-runner, tags]
+  variables:
+    PKGS: python3
+  rules:
+    - if: '$CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" && $CI_MERGE_REQUEST_TARGET_BRANCH_SHA == $CI_MERGE_REQUEST_DIFF_BASE_SHA'
+      when: never
+    - *rules
+  # long-test, not test: the race detector makes this a ~35m job, and running it
+  # alongside unit-tests and lint on the shared runner starved both of CPU --
+  # unit-tests failed on localhost "context deadline exceeded" and lint hit its
+  # 1h timeout at 3x its usual runtime. It still waits for unit-tests, which now
+  # starts with the pipeline instead of after the protobuf stage.
+  stage: long-test
+  needs:
+    - job: unit-tests
+      optional: true
+      artifacts: false
+  timeout: 1h
+  before_script:
+    - !reference [.pkg-install, before_script]
+    - !reference [.go-private-auth, before_script]
+    - !reference [.stable-mtimes, before_script]
+  script:
+    - make test-race-bifrost
+  artifacts:
+    when: always
+    reports:
+      junit: test-quality-reports/root-mocknet-race-bifrost/junit.xml
+    paths:
+      - test-quality-reports/root-mocknet-race-bifrost/
+
+# Curated mutations fail when an assertion survives, an anchor changes, or a
+# baseline cannot run. The runner owns the shared build lock and time budget.
+security-mutations-fast:
+  tags: !reference [.small-runner, tags]
+  rules:
+    - if: '$CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" && $CI_MERGE_REQUEST_TARGET_BRANCH_SHA == $CI_MERGE_REQUEST_DIFF_BASE_SHA'
+      when: never
+    # The observer baseline imports tss-lib-private, which fork MRs cannot fetch.
+    - if: $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH != $CI_MERGE_REQUEST_PROJECT_PATH
+      when: never
+    - if: '$CI_MERGE_REQUEST_IID && $CI_PIPELINE_SOURCE != "schedule"'
+      changes:
+        paths:
+          - bifrost/observer/**/*
+          - bifrost/pkg/chainclients/shared/signing/**/*
+          - common/**/*
+          - x/thorchain/types/**/*
+          - scripts/test-security-mutations*
+          - build/scripts/tests/test_security_mutations.py
+          - go.mod
+          - go.sum
+  stage: long-test
+  needs:
+    - job: unit-tests
+      optional: true
+      artifacts: false
+  timeout: 40m
+  variables:
+    PKGS: python3 util-linux
+  before_script:
+    - !reference [.pkg-install, before_script]
+    - !reference [.go-private-auth, before_script]
+  script:
+    - python3 scripts/test-security-mutations.py --mode fast --budget-seconds 1800 --summary test-quality-reports/mutations-fast.json
+  artifacts:
+    when: always
+    paths:
+      - test-quality-reports/mutations-fast.json
+
+consensus-determinism:
+  tags: !reference [.small-runner, tags]
+  rules: *rules
+  stage: long-test
+  needs:
+    - job: unit-tests
+      optional: true
+      artifacts: false
+  timeout: 25m
+  variables:
+    PKGS: util-linux
+  before_script:
+    - !reference [.pkg-install, before_script]
+    - !reference [.go-private-auth, before_script]
+    - !reference [.stable-mtimes, before_script]
+  script:
+    - mkdir -p test-quality-reports
+    - sh -c 'scripts/test-consensus-determinism.sh > test-quality-reports/consensus-determinism.log 2>&1; rc=$?; cat test-quality-reports/consensus-determinism.log; exit "$rc"'
+  artifacts:
+    when: always
+    paths:
+      - test-quality-reports/consensus-determinism.log
+
+.security-fuzz-base:
+  tags: !reference [.small-runner, tags]
+  stage: long-test
+  needs:
+    - job: unit-tests
+      optional: true
+      artifacts: false
+  variables:
+    PKGS: util-linux
+    FUZZ_CORPUS_DIR: "$CI_PROJECT_DIR/.security-fuzz-corpus"
+  # Each branch keeps its own corpus, seeded from the default branch's, so a
+  # crasher saved by one branch is never replayed on another. The fuzzer reads
+  # and writes it in the job's own checkout, not the runner host's shared build
+  # cache, so fast and deep fuzz jobs never wait on each other and every
+  # failure fails the job.
+  cache:
+    key: security-fuzz-corpus-v2-$CI_COMMIT_REF_SLUG
+    fallback_keys:
+      - security-fuzz-corpus-v2-$CI_DEFAULT_BRANCH
+    paths:
+      - .security-fuzz-corpus/
+  before_script:
+    - !reference [.pkg-install, before_script]
+    - !reference [.go-private-auth, before_script]
+    - !reference [.stable-mtimes, before_script]
+  script:
+    - mkdir -p test-quality-reports
+    - sh -c 'scripts/test-security-fuzz.sh > test-quality-reports/security-fuzz.log 2>&1; rc=$?; cat test-quality-reports/security-fuzz.log; exit "$rc"'
+  artifacts:
+    when: always
+    paths:
+      - test-quality-reports/security-fuzz.log
+      # go test -fuzz writes failing inputs under the package's testdata/fuzz;
+      # keep them so the logged rerun command has its reproducer.
+      - x/thorchain/memo/testdata/fuzz/
+      - common/testdata/fuzz/
+      - bifrost/pkg/chainclients/solana/rpc/testdata/fuzz/
+      - bifrost/p2p/messages/testdata/fuzz/
+
+security-fuzz-fast:
+  extends: .security-fuzz-base
+  rules: *rules
+  timeout: 25m
+  variables:
+    FUZZ_TIME: 1000x
+
+security-fuzz-deep:
+  extends: .security-fuzz-base
+  rules: *rules
+  timeout: 1h
+  variables:
+    FUZZ_TIME: 20s
+
+accounting-properties-deep:
+  tags: !reference [.small-runner, tags]
+  rules: *rules
+  stage: long-test
+  needs:
+    - job: unit-tests
+      optional: true
+      artifacts: false
+  timeout: 30m
+  variables:
+    PKGS: util-linux
+  before_script:
+    - !reference [.pkg-install, before_script]
+    - !reference [.go-private-auth, before_script]
+    - !reference [.stable-mtimes, before_script]
+  script:
+    - mkdir -p test-quality-reports
+    - sh -c 'scripts/test-accounting-property.sh campaign > test-quality-reports/accounting-properties-deep.log 2>&1; rc=$?; cat test-quality-reports/accounting-properties-deep.log; exit "$rc"'
+  artifacts:
+    when: always
+    paths:
+      - test-quality-reports/accounting-properties-deep.log
+
+test-regression:
+  tags: !reference [.small-runner, tags]
+  rules:
+    - if: '$CI_MERGE_REQUEST_EVENT_TYPE == "merge_train" && $CI_MERGE_REQUEST_TARGET_BRANCH_SHA == $CI_MERGE_REQUEST_DIFF_BASE_SHA'
+      when: never
+    - *rules
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - runner_external_dependency_failure
+      - runner_interrupted
+      - api_failure
+      - stuck_pending_with_matching_runners
+      - no_updates_running
+      - scheduler_failure
+      - unknown_failure
+      - data_integrity_failure
+      - script_failure
+    exit_codes:
+      - 75
+  stage: long-test
+  timeout: 2h
+  needs: !reference [.long-test-gate, needs]
+  # Runs in the job container instead of building ci/Dockerfile.regtest in an
+  # empty dind daemon, so the runner's warm /go-build-cache and /go-mod-cache
+  # replace a cold `go mod download` and a cold compile of three binaries.
+  # Each suite file gets its own home and ports (offset by file index), so
+  # PARALLELISM cannot collide. The module cache is warm, so like unit-tests
+  # this only warns when no credential can read tss-lib-private.
+  # `make test-regression` still runs the same targets in docker for local use.
+  environment:
+    name: integration
+  variables:
+    TIME_FACTOR: "2"
+    PARALLELISM: "10"
+    FAIL_FAST: "true"
+    PKGS: jq
+    REGTEST_BIN_DIR: /tmp/regtest-bin
+    REGTEST_HOME_BASE: /tmp/regtest-home
+    REGTEST_MNT_DIR: $CI_PROJECT_DIR/test/regression/mnt
+  before_script:
+    - !reference [.pkg-install, before_script]
+    - !reference [.go-private-auth, before_script]
+  script:
+    - make _build-test-regression
+    - make _test-regression UID=0 GID=0
+    - |
+      CHANGES=$(git status --porcelain test/regression/mnt/exports/ test/regression/mnt/blocks/)
+      if [ -n "$CHANGES" ]; then
+        echo "Detected uncommitted regression test exports or blocks:"
+        echo "$CHANGES"
+        echo "Please run 'make test-regression' locally and commit the changes."
+        exit 1
+      fi
+
+include:
+  - template: Security/SAST.gitlab-ci.yml
+  - template: Security/Secret-Detection.gitlab-ci.yml
+
+# NOTE: The following included jobs have internal rule definitions that need to be
+# overwritten for them to trigger on merge requests. We overwrite all with the default
+# workflow rule set.
+
+secret_detection:
+  tags: !reference [.small-runner, tags]
+  stage: test
+  needs: []
+  rules: *rules
+
+semgrep:
+  tags: !reference [.small-runner, tags]
+  stage: test
+  needs: []
+  rules: *rules
+  image: semgrep/semgrep:1.140.0
+  # --error makes findings fail the job; the previous `|| true` meant this check
+  # could never fail. Rules live in-repo (semgrep/) so no network fetch is needed.
+  script:
+    # --no-git-ignore: target discovery must not depend on git working inside the
+    # image, otherwise a git error scans 0 files and still exits 0.
+    - semgrep scan --config semgrep/ --no-git-ignore --error --metrics=off --gitlab-sast --output gl-sast-report.json .
+  artifacts:
+    when: always
+    reports:
+      sast: gl-sast-report.json
+
+govulncheck:
+  tags: !reference [.small-runner, tags]
+  stage: test
+  needs: []
+  rules: *rules
+  variables:
+    PKGS: jq
+  before_script:
+    - !reference [.pkg-install, before_script]
+    - !reference [.go-private-auth, before_script]
+  script:
+    # fails on reachable vulnerable symbols not accepted in .govulncheck-ignore
+    - ./scripts/govulncheck.sh

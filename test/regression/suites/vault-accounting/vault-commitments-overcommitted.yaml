@@ -1,0 +1,82 @@
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-pool-state.yaml" }}
+---
+# An unsigned outbound of 150M BTC is assigned to a vault whose ledger holds
+# 100M (its 10,000 MaxGas is committed too). Outbound vault selection never
+# assigns this, so it comes from genesis; the vault_commitments route must
+# report the gap before anything is signed.
+type: state
+genesis:
+  app_state:
+    thorchain:
+      tx_outs:
+        - height: "1"
+          tx_array:
+            - chain: BTC
+              coin:
+                amount: "150000000"
+                asset: BTC.BTC
+              gas_rate: "10"
+              in_hash: "{{ observe_txid 9 }}"
+              max_gas:
+                - amount: "10000"
+                  asset: BTC.BTC
+                  decimals: "8"
+              memo: "OUT:{{ observe_txid 9 }}"
+              to_address: {{ addr_btc_fox }}
+              vault_pub_key: {{ pubkey_dog }}
+---
+# asset_backing also owes the outbound (pool 100M + outbound 150M > 100M held)
+type: create-blocks
+count: 1
+skip_invariant_routes:
+  - vault_commitments
+  - asset_backing
+---
+type: check
+endpoint: http://localhost:1317/thorchain/invariant/vault_commitments
+asserts:
+  - .broken == true
+  - '.msg == ["overcommitted: 50010000 BTC.BTC ActiveVault vault {{ pubkey_dog }} holds 100000000, pending outbounds 150010000"]'
+---
+type: check
+endpoint: http://localhost:1317/thorchain/invariant/asset_backing
+asserts:
+  - .broken == true
+  - '.msg == ["insolvent: 150000000 BTC.BTC vaults hold 100000000 deficit 0, owe 250000000 (pool 100000000 trade 0 secured 0 swaps 0 outbounds 150000000)"]'
+---
+# 150M more reaches the vault without touching the pool, covering both
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "150000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "noop"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+# every invariant route is checked again after this block
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/invariant/vault_commitments
+asserts:
+  - .broken == false
+---
+type: check
+endpoint: http://localhost:1317/thorchain/vaults/asgard
+asserts:
+  - .[0].coins[]|select(.asset == "BTC.BTC")|.amount == "250000000"

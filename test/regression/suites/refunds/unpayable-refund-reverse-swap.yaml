@@ -1,0 +1,82 @@
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-eth-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-mimir
+key: SigningTransactionPeriod
+value: 3
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-mimir
+key: MaxOutboundAttempts
+value: 2
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/mimir
+asserts:
+  - .MAXOUTBOUNDATTEMPTS == 2
+  - .SIGNINGTRANSACTIONPERIOD == 3
+---
+########################################################################################
+# A BTC -> ETH swap names a refund address the signer cannot pay (a hash160
+# bech32-encoded without the witness version). Its ETH outbound is never signed,
+# so at MaxOutboundAttempts the reverse swap pays the original sender instead.
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "5000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "=:ETH.ETH:{{ addr_eth_fox }}/tb1rsqsdv43tvudk96d84prp78qlpdfu5w7j4w3vl"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|length == 1
+  - .[0].in_hash == "{{ observe_txid 1 }}"
+  - .[0].chain == "ETH"
+---
+type: create-blocks
+count: 7
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block?height=10
+asserts:
+  - '[.end_block_events[]|select(.type == "failed_outbound_recovery")]|length == 1'
+  - .end_block_events[]|select(.type == "failed_outbound_recovery")|.recovery_type == "reverse_swap"
+  - .end_block_events[]|select(.type == "failed_outbound_recovery")|.destination == "{{ addr_btc_fox }}"
+---
+type: create-blocks
+count: 2
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - .|map(select(.chain == "BTC"))|length == 1
+  - .[]|select(.chain == "BTC")|.to_address == "{{ addr_btc_fox }}"

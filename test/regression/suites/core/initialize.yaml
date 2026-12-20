@@ -1,0 +1,45 @@
+{{ template "default-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/pools
+asserts:
+  - .|length == 0
+---
+type: check
+endpoint: http://localhost:1317/cosmos/bank/v1beta1/supply
+asserts:
+  - .supply[]|select(.denom == "rune")|.amount|tonumber == 500000e8
+---
+type: check
+endpoint: http://localhost:1317/thorchain/inbound_addresses
+asserts:
+  - .|length == 15
+  # all addresses should be for the dog mnemonic
+  - .[]|select(.chain == "AVAX")|.address == "{{ addr_avax_dog }}"
+  - .[]|select(.chain == "BCH")|.address == "{{ addr_bch_dog }}"
+  - .[]|select(.chain == "BTC")|.address == "{{ addr_btc_dog }}"
+  - .[]|select(.chain == "DOGE")|.address == "{{ addr_doge_dog }}"
+  - .[]|select(.chain == "ETH")|.address == "{{ addr_eth_dog }}"
+  - .[]|select(.chain == "GAIA")|.address == "{{ addr_gaia_dog }}"
+  - .[]|select(.chain == "NOBLE")|.address == "{{ addr_noble_dog }}"
+  - .[]|select(.chain == "LTC")|.address == "{{ addr_ltc_dog }}"
+  - .[]|select(.chain == "BSC")|.address == "{{ addr_bsc_dog }}"
+  - .[]|select(.chain == "BASE")|.address == "{{ addr_base_dog }}"
+  - .[]|select(.chain == "TRON")|.address == "{{ addr_tron_dog }}"
+  - .[]|select(.chain == "XRP")|.address == "{{ addr_xrp_dog }}"
+  - .[]|select(.chain == "SOL")|.address == "{{ addr_sol_dog }}"
+  - .[]|select(.chain == "POL")|.address == "{{ addr_pol_dog }}"
+  - .[]|select(.chain == "ZEC")|.address == "{{ addr_zec_dog_tex }}"
+  # initialize should only expose the regular vault family until the dedicated
+  # XMR monovault keygen has produced an active vault.
+  - '[.[]|select(.pub_key == "{{ pubkey_dog }}")]|length == 14'
+  - '[.[]|select(.pub_key == "{{ pubkey_dog_eddsa }}")]|length == 1'
+---
+type: check
+endpoint: http://localhost:1317/thorchain/network?height=1000
+status: 500
+asserts:
+  - .message|test("cannot query with height in the future")

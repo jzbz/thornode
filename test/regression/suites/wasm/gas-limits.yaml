@@ -1,0 +1,113 @@
+{{ template "default-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-mimir
+key: WasmPermissionless
+value: 1
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-store-code
+sender: {{ addr_thor_dog }}
+wasm_file: "counter.wasm"
+gas: 2000000
+---
+type: create-blocks
+count: 1
+---
+type: tx-instantiate-contract
+code_id: 1
+msg: {}
+label: "gas-limited-counter"
+sender: {{ addr_thor_dog }}
+gas: 100000
+---
+type: create-blocks
+count: 1
+---
+# Per-block cap: BaseApp's block gas meter accumulates each delivered tx's whole
+# gas, and EnterScope reads it, so the cap is shared across a block's txs. An
+# increment costs 53541 whole-tx gas (about 38k of it before the VM starts), so a
+# cap of 80000 admits one increment but not a second in the same block. The two
+# txs are identical, so the second fails only because the first has been charged
+# to the block meter.
+type: tx-mimir
+key: WasmMaxGasPerBlock
+value: 80000
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-execute-contract
+sender: {{ addr_thor_dog }}
+contract: "tthor14hj2tavq8fpesdwxxcu44rty3hh90vhujrvcmstl4zr3txmfvw9sw58u9f"
+msg: { "increment": {} }
+gas: 100000
+sequence: 4
+---
+type: tx-execute-contract
+sender: {{ addr_thor_dog }}
+contract: "tthor14hj2tavq8fpesdwxxcu44rty3hh90vhujrvcmstl4zr3txmfvw9sw58u9f"
+msg: { "increment": {} }
+gas: 100000
+sequence: 5
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .txs | length == 2
+  - .txs[0].result.code == 0
+  - .txs[1].result.code != 0
+  - .txs[1].result.log | ascii_downcase | contains("out of gas")
+---
+type: check
+endpoint: http://localhost:1317/cosmwasm/wasm/v1/contract/tthor14hj2tavq8fpesdwxxcu44rty3hh90vhujrvcmstl4zr3txmfvw9sw58u9f/smart/eyJjb3VudCI6e319
+asserts:
+  - .data == "1"
+---
+# Raise the aggregate block allowance again so the assertions below isolate the
+# per-transaction cap.
+type: tx-mimir
+key: WasmMaxGasPerBlock
+value: 1000000000
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-mimir
+key: WasmMaxGasPerTx
+value: 1000
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+# A direct x/wasm transaction must fail at the VM execution boundary.
+type: tx-execute-contract
+sender: {{ addr_thor_dog }}
+contract: "tthor14hj2tavq8fpesdwxxcu44rty3hh90vhujrvcmstl4zr3txmfvw9sw58u9f"
+msg: { "increment": {} }
+gas: 100000
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .txs[0].result.code != 0
+  - .txs[0].result.log | ascii_downcase | contains("out of gas")
+---
+type: check
+endpoint: http://localhost:1317/cosmwasm/wasm/v1/contract/tthor14hj2tavq8fpesdwxxcu44rty3hh90vhujrvcmstl4zr3txmfvw9sw58u9f/smart/eyJjb3VudCI6e319
+asserts:
+  - .data == "1"

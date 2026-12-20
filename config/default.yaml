@@ -1,0 +1,1246 @@
+########################################################################################
+# Bifrost
+########################################################################################
+# trunk-ignore-all(codespell/misspelled)
+bifrost:
+  # leveldb defaults to start, plus 10 bit per key filter
+  observer_leveldb: &default-leveldb
+    filter_bits_per_key: 10
+    compaction_table_size_multiplier: 1
+    write_buffer: 4194304
+    block_cache_capacity: 8388608
+    compact_on_init: false
+  observer_workers: 0
+
+  metrics:
+    enabled: true
+    pprof_enabled: false
+    listen_port: 9000
+    read_timeout: 30s
+    write_timeout: 30s
+    chains:
+      - AVAX
+      - BCH
+      - BTC
+      - DOGE
+      - ETH
+      - GAIA
+      - LTC
+      - BSC
+      - BASE
+      - TRON
+      - XRP
+      - XMR
+      - NOBLE
+      - SOL
+      - POL
+      - ZEC
+  thorchain:
+    chain_id: thorchain
+    chain_host: localhost:1317
+    chain_rpc: ""
+    chain_ebifrost: localhost:50051
+    chain_home_folder: ""
+    signer_name: ""
+  attestation_gossip:
+    observe_reconcile_interval: 15s
+    late_observe_timeout: 5m
+    non_quorum_timeout: 10h
+    min_time_between_attestations: 30s
+    ask_peers: 10
+    ask_peers_delay: 5s
+    max_batch_size: 100
+    batch_interval: 2s
+    peer_timeout: 20s
+    state_sync_timeout: 30m
+    peer_concurrent_sends: 4
+    peer_concurrent_receives: 5
+  signer:
+    backup_keyshares: true
+    signer_db_path: /var/data/bifrost/signer_db
+    retry_interval: 2s
+    reschedule_buffer_blocks: 150 # 15 minutes
+    block_scanner:
+      chain_id: ThorChain
+      start_block_height: 0
+      block_retry_interval: 10s
+      # polls the local thornode; a short backoff gets new blocks to keysign sooner
+      block_height_discover_back_off: 1s
+      block_scan_processors: 1
+      start_block: "0"
+      http_request_timeout: 30s
+      http_request_read_timeout: 30s
+      http_request_write_timeout: 30s
+      max_http_request_retry: "10"
+    leveldb: *default-leveldb
+    auto_observe: true
+    keygen_timeout: 5m
+    frost_keygen_timeout: 5m
+    keysign_timeout: 45s
+    party_timeout: 45s
+    pre_param_timeout: 5m
+  tss:
+    rendezvous: asgard
+    p2p_port: 5040
+    info_address: :6040
+    bootstrap_peers: ""
+    external_ip: ""
+    max_keyshare_recover_scan_blocks: 100
+    # keyshare_archive_rpc: OPTIONAL THORChain RPC endpoint with deeper (unpruned)
+    # block history. When a legacy keyshare backup is in the pruned part of this
+    # node's history — the whole scan window below the block-store floor, or just the
+    # clamped sub-window of a partly-available window — recovery makes ONE bounded,
+    # verify-only fetch from this endpoint before starting degraded. The endpoint is
+    # never trusted: a fetched
+    # backup is accepted only if it decrypts with this node's key AND the recovered
+    # share's pubkey equals the vault pubkey from THORChain. Default empty (no
+    # hardcoded third party) → the archive fetch is skipped.
+    keyshare_archive_rpc: ""
+  chains:
+    btc: &default-chain
+      disabled: false
+      signer_cache_expiry: 72h # 3 days - for chains without embedded block hashes
+      # Optional TRON solidity HTTP API base URL for failed-payment recovery.
+      solidity_api_host: ""
+      chain_id: BTC
+      cosmos_chain_id: ""
+      username: thorchain
+      password: password
+      wallet_username: ""
+      wallet_password: ""
+      http_post_mode: 1
+      disable_tls: 1
+      parallel_mempool_scan: 5
+      mempool_tx_id_cache_size: 1_000_000
+      scanner_leveldb:
+        <<: *default-leveldb
+        compaction_table_size_multiplier: 10
+        write_buffer: 20971520 # 20mb
+        block_cache_capacity: 536870912 # 512mb
+      min_confirmations: 0
+      max_rpc_retries: 9 # about 1 min
+      max_pending_nonces: 0
+      authorization_bearer: ""
+      wallet_authorization_bearer: ""
+      signer_backend: ""
+      signer_endpoint: ""
+      signer_authorization_bearer: ""
+      signer_username: ""
+      signer_password: ""
+      signer_expected_network: ""
+      signer_expected_commit: ""
+      signer_allow_insecure_http: false
+      xmr_consolidation_enabled: false
+      xmr_consolidation_check_interval_blocks: 0
+      xmr_consolidation_cooldown_blocks: 0
+      xmr_consolidation_min_unlocked_outputs: 0
+      xmr_consolidation_target_outputs: 0
+      xmr_consolidation_min_unlocked_atomic: 0
+      xmr_consolidation_reserve_bps: 0
+      xmr_consolidation_churn_lookahead_blocks: 0
+      xmr_consolidation_max_retries: 0
+      xmr_consolidation_max_inputs: 0
+      xmr_consolidation_max_lock_bps: 0
+      evm:
+        max_gas_tip_percentage: 0
+        token_max_gas_multiplier: 0
+        aggregator_max_gas_multiplier: 0
+        extra_l1_gas_fee: 0
+        reconstruct_liabilities_concurrency: 0
+      utxo: &utxo
+        block_cache_count: 144
+        transaction_batch_size: 500
+        max_mempool_batches: 10
+        estimated_average_tx_size: 1000
+        default_min_relay_fee_sats: 1000
+        default_sats_per_vbyte: 25
+        max_sats_per_vbyte: 9765 # backwards compatible with 1e8/10/1024
+        min_sats_per_vbyte: 2
+        min_utxo_confirmations: 1
+        max_utxos_to_spend: 10
+        max_mempool_ancestors: 25 # BTC/LTC/DOGE limit is 25 (GetMempoolEntry ancestorcount includes the tx itself)
+      block_scanner: &default-block-scanner
+        max_reorg_rescan_blocks: 72 # 12h
+        chain_id: BTC
+        enforce_block_height: false
+        block_scan_processors: 1
+        block_height_discover_back_off: 5s
+        observation_flexibility_blocks: 3
+        block_retry_interval: 10s
+        http_request_timeout: 30s
+        http_request_read_timeout: 30s
+        http_request_write_timeout: 30s
+        max_http_request_retry: 10
+        db_path: /var/data/bifrost/observer
+        scan_mempool: true
+        max_contract_tx_logs: 0
+
+        # the following defaults must be defined to override with environment
+        start_block_height: 0
+        # forward-only floor for the block scanner: effective start is
+        # max(floor_block_height, persisted pos), so it never starts/rolls back below
+        # this height nor redoes already-scanned work (0 = off). Use to durably SKIP a
+        # known-bad range; for catch-up use max_resume_block_lag. SOL: best-effort.
+        # MUST be set identically across all validators or a real inbound can miss
+        # observation supermajority.
+        floor_block_height: 0
+        cosmos_grpc_host: ""
+        cosmos_grpc_tls: false
+        cosmos_gas_cache_transactions: 0
+        gas_cache_blocks: 0
+        whitelist_tokens: []
+        whitelist_cosmos_assets: []
+        concurrency: 0
+        prefetch_blocks: 0
+        max_gas_limit: 0
+        fixed_gas_rate: 0
+        gas_price_resolution: 1 # 1 sats/vbyte
+        max_resume_block_lag: 1h
+        max_healthy_lag: 30m
+        # node-local block time for bifrost's block-count <-> duration conversions
+        # (health gate, resume lag, flex window); 0 = the chain's common constant
+        approximate_block_time: 0s
+        transaction_batch_size: 500
+        # most balance reads per JSON-RPC batch in EVM solvency reports;
+        # 0 = transaction_batch_size, 1 = no batching
+        solvency_batch_size: 0
+        reference_address: ""
+        solana:
+          scan_interval: 15s
+          scan_inactive_vaults: false
+          fee_update_interval: 50
+          fee_sample_slots: 10
+
+      # the following defaults must be defined to override with environment
+      chain_host: ""
+      chain_network: ""
+      rpc_host: ""
+      api_host: ""
+      cosmos_grpc_host: ""
+      cosmos_grpc_tls: false
+      opt_to_retire: false
+      solvency_blocks: 0
+
+    eth:
+      <<: *default-chain
+      chain_id: ETH
+      max_pending_nonces: 3
+      evm:
+        max_gas_tip_percentage: 20
+        token_max_gas_multiplier: 3
+        aggregator_max_gas_multiplier: 10
+        extra_l1_gas_fee: 0
+        reconstruct_liabilities_concurrency: 8
+      block_scanner:
+        <<: *default-block-scanner
+        max_reorg_rescan_blocks: 96 # 3 epochs
+        gas_cache_blocks: 40
+        concurrency: 1
+        chain_id: ETH
+        observation_flexibility_blocks: 20
+        max_gas_limit: 100000
+        max_contract_tx_logs: 200
+        gas_price_resolution: 10 # 10 gwei
+      mempool_tx_id_cache_size: 0
+      scanner_leveldb: *default-leveldb
+
+    base:
+      <<: *default-chain
+      chain_id: BASE
+      # Deliberately NOT scaled 10x for Denim. Solvency is checked at heights where
+      # height % solvency_blocks == 0 (evm/client.go). The scanner visits every height
+      # (~20s cadence at 100), but while BASE is halted only SolvencyCheckRunner can send
+      # the all-clear, and it samples the safe head, which jumps ~100-280 blocks every
+      # ~40-60s. It only reports when a jump lands exactly on a multiple, so 1000 would
+      # stretch a halt's recovery ~10x (to hours). Keep 100 until that runner detects a
+      # crossed multiple instead.
+      solvency_blocks: 100
+      max_pending_nonces: 3
+      evm:
+        max_gas_tip_percentage: 20
+        token_max_gas_multiplier: 3
+        aggregator_max_gas_multiplier: 10
+        # deteremined as 90th percentile of observed delta across 1 month on mainnet nodes
+        extra_l1_gas_fee: 700
+        reconstruct_liabilities_concurrency: 8
+      block_scanner:
+        <<: *default-block-scanner
+        # Denim (2026-11-05) cut Base blocks from 2s to ~0.2s. The health gate scores lag
+        # as (tip - current) * block time, so with the common BASE constant (still 2s: it
+        # is consensus-visible via QuoteSwap and moves only at a coordinated release) a
+        # scanner 900 blocks behind (max_healthy_lag 30m / 2s) tripped unhealthy, though
+        # that is only ~3 min of real lag, an ordinary catch-up backlog post-Denim. The
+        # signer then refused BASE. This node-local override fixes bifrost now; remove it
+        # once the common constant is 200. It also sizes the stale-fee fallback
+        # (blockscanner.go: every ~1h of blocks), which ran every ~6 min on the stale 2s.
+        approximate_block_time: 200ms
+        # gas_cache_blocks and max_reorg_rescan_blocks are bumped ~10x to hold their
+        # original wall-clock span (observation_flexibility_blocks is sized separately, to
+        # the safe-head batch; see its comment). gas_cache_blocks 40 -> 400 keeps the
+        # network-fee median-of-medians over ~80s of blocks (40 was ~8s post-Denim,
+        # making the reported fee 10x noisier).
+        gas_cache_blocks: 400
+        # BASE had no max_reorg_rescan_blocks override, so it inherited the anchor's 72
+        # (~144s at 2s blocks, ~14.4s post-Denim). An inbound
+        # observed then reorged away only gets an ErrataTx if its block meta is still in
+        # this window; one L1 slot is now ~60 L2 blocks, so a reorg beyond 72 blocks
+        # would leave a credit with no funds behind it. 720 restores the ~144s window.
+        max_reorg_rescan_blocks: 720
+        # Production is ~5 blk/s post-Denim. Block-level parallelism — the catch-up lever —
+        # is prefetch_blocks: it starts prefetch_blocks-1 concurrent block fetches ahead of
+        # the cursor (blockscanner.go), each ~1 RPC (GetBlock), plus one
+        # eth_getBlockReceipts when the bloom may match a router, so at most ~14 in-flight
+        # at 8. Scaling the measured 5.4 blk/s (at the old prefetch 4)
+        # across 4 -> 8 lookahead gives ~9-11 blk/s, comfortably over production.
+        # concurrency does NOT fetch blocks: it only sizes the semaphore for goroutines
+        # that parse already-fetched receipts (evm_block_scanner.go); 8 gives a little CPU
+        # headroom on tx-heavy blocks and is otherwise cheap.
+        concurrency: 8
+        prefetch_blocks: 8
+        chain_id: BASE
+        # evm_block_scanner.go skips reportNetworkFee + solvency reporting while the
+        # scanner is more than this many blocks behind tip. 20 -> 200 restores the
+        # pre-Denim ~40s span (20 blocks at 2s). BASE's tip is the safe head, which jumps
+        # ~100-280 blocks every ~40-60s, so the first ~0-80 blocks of a large batch still
+        # skip reporting (a later multiple reports instead). Don't widen it to cover whole
+        # batches: solvency compares the balance AT the scanned height with Asgard NOW,
+        # so a node far behind tip can vote a healthy vault insolvent (slash points), and
+        # more prefetch-goroutine fee reports widen the fee-vote height spread.
+        observation_flexibility_blocks: 200
+        max_gas_limit: 100000
+        max_contract_tx_logs: 200
+        gas_price_resolution: 100 # mwei
+        whitelist_tokens:
+          - 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 # USDC
+          - 0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf # cbBTC
+          - 0xacfE6019Ed1A7Dc6f7B508C02d1b04ec88cC21bf # Venice (VVV)
+          - 0x0b3e328455c4059EEb9e3f84b5543F74E24e7E1b # Virtuals
+          # - 0x4ed4E862860beD51a9570b96d89aF5E1B0Efefed # Degen
+          # - 0x0578d8A44db98B23BF096A382e016e29a5Ce0ffe # Higher
+          # - 0x1bc0c42215582d5A085795f4baDbaC3ff36d1Bcb # Clanker
+          - 0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42 # EURC
+          - 0xcbada732173e39521cdbe8bf59a6dc85a9fc7b8c # cbADA
+          - 0xcbd06e5a2b0c65597161de254aa074e489deb510 # cbDOGE
+          - 0xcb17c9db87b595717c857a08468793f5bab6445f # cbLTC
+          - 0xcb585250f852c6c6bf90434ab21a00f02833a4af # cbXRP
+          - 0x7431ada8a591c955a994a21710752ef9b882b8e3 # MOR
+      mempool_tx_id_cache_size: 0
+      scanner_leveldb: *default-leveldb
+
+    pol:
+      <<: *default-chain
+      chain_id: POL
+      solvency_blocks: 50
+      max_pending_nonces: 3
+      evm:
+        max_gas_tip_percentage: 20
+        token_max_gas_multiplier: 3
+        aggregator_max_gas_multiplier: 10
+        extra_l1_gas_fee: 0
+        reconstruct_liabilities_concurrency: 8
+      block_scanner:
+        <<: *default-block-scanner
+        max_reorg_rescan_blocks: 96 # 3 epochs
+        gas_cache_blocks: 40
+        concurrency: 1
+        chain_id: POL
+        observation_flexibility_blocks: 20
+        max_gas_limit: 100000
+        max_contract_tx_logs: 200
+        gas_price_resolution: 10 # 10 gwei
+      mempool_tx_id_cache_size: 0
+      scanner_leveldb: *default-leveldb
+
+    tron:
+      <<: *default-chain
+      signer_cache_expiry: 2h # TRON keysigns embed a recent ref block; a long window is unnecessary
+      chain_id: TRON
+      block_scanner:
+        <<: *default-block-scanner
+        chain_id: TRON
+        gas_price_resolution: 100_000
+        observation_flexibility_blocks: 40
+        scan_mempool: false
+        # TCpyVx6RVmrQsE3Xo3epB7y1CdJdCdAwAx is a generated address,
+        # funded with 1 TRX & 1 USDT initially
+        reference_address: "TCpyVx6RVmrQsE3Xo3epB7y1CdJdCdAwAx"
+        whitelist_tokens:
+          - TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t # USDT
+      mempool_tx_id_cache_size: 0
+      scanner_leveldb: *default-leveldb
+
+    avax:
+      <<: *default-chain
+      chain_id: AVAX
+      solvency_blocks: 100
+      max_pending_nonces: 3
+      evm:
+        token_max_gas_multiplier: 3
+        aggregator_max_gas_multiplier: 10
+        max_gas_tip_percentage: 0
+        extra_l1_gas_fee: 0
+        reconstruct_liabilities_concurrency: 8
+      block_scanner:
+        <<: *default-block-scanner
+        max_reorg_rescan_blocks: 0 # avax has guaranteed finality
+        concurrency: 1
+        chain_id: AVAX
+        gas_cache_blocks: 40
+        gas_price_resolution: 10 # nAvax
+        observation_flexibility_blocks: 80
+        max_gas_limit: 100000
+        max_contract_tx_logs: 200
+        whitelist_tokens:
+          - 0x9702230A8Ea53601f5cD2dc00fDBc13d4dF4A8c7 # USDT
+          - 0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E # USDC
+          - 0xFE6B19286885a4F7F55AdAD09C3Cd1f906D2478F # WSOL
+          - 0x093783055F9047C2BfF99c4e414501F8A147bC69 # ALOT
+          - 0xC891EB4cbdEFf6e073e859e987815Ed1505c2ACD # EURC
+      mempool_tx_id_cache_size: 0
+      scanner_leveldb: *default-leveldb
+
+    bsc:
+      disabled: true
+      <<: *default-chain
+      chain_id: BSC
+      solvency_blocks: 100
+      max_pending_nonces: 3
+      evm:
+        token_max_gas_multiplier: 3
+        aggregator_max_gas_multiplier: 10
+        max_gas_tip_percentage: 0
+        extra_l1_gas_fee: 0
+        reconstruct_liabilities_concurrency: 8
+      block_scanner:
+        <<: *default-block-scanner
+        max_reorg_rescan_blocks: 600 # 30m
+        concurrency: 4
+        prefetch_blocks: 4
+        chain_id: BSC
+        gas_cache_blocks: 40
+        gas_price_resolution: 1 # gwei
+        observation_flexibility_blocks: 80
+        max_gas_limit: 100000
+        max_contract_tx_logs: 200
+        whitelist_tokens:
+          - 0x55d398326f99059fF775485246999027B3197955 # Binance Pegged USDT
+          - 0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d # Binance Pegged USDC
+          - 0xe9e7CEA3DedcA5984780Bafc599bD69ADd087D56 # Binance Pegged BUSD
+          - 0x1AF3F329e8BE154074D8769D1FFa4eE058B1DBc3 # Binance Pegged DAI
+          - 0x14016E85a25aeb13065688cAFB43044C2ef86784 # True USD
+          - 0x2170Ed0880ac9A755fd29B2688956BD959F933F8 # Binance Pegged ETH
+          - 0x7130d2A12B9BCbFAe4f2634d864A1Ee1Ce3Ead9c # Binance Pegged BTC
+          - 0x570A5D26f7765Ecb712C0924E4De545B89fD43dF # Binance Pegged SOL
+          - 0x3EE2200Efb3400fAbB9AacF31297cBdD1d435D47 # Binance Pegged Cardano
+          - 0x4B0F1812e5Df2A09796481Ff14017e6005508003 # Trust Wallet Token (TWT)
+          - 0x0E09FaBB73Bd3Ade0a17ECC321fD13a19e81cE82 # PancakeSwap (CAKE)
+          - 0x53312F85Bba24C8cb99CFFc13BF82420157230d3 # Moca (Moca)
+          - 0x8d0d000ee44948fc98c9b98a4fa4921476f08b0d # World Liberty Financial USD (USD1)
+          - 0x31d0E332ccEf98b583E40e0cEFBb7502c9a6b3f8 # NYM
+      mempool_tx_id_cache_size: 0
+      scanner_leveldb: *default-leveldb
+
+    doge:
+      <<: *default-chain
+      chain_id: DOGE
+      block_scanner:
+        <<: *default-block-scanner
+        max_reorg_rescan_blocks: 720 # 12h
+        chain_id: DOGE
+        gas_price_resolution: 500_000 # sats
+        gas_cache_blocks: 10
+        scan_mempool: false
+      mempool_tx_id_cache_size: 1_000_000
+      scanner_leveldb: *default-leveldb
+      min_confirmations: 2
+      utxo:
+        <<: *utxo
+        block_cache_count: 1440
+        default_sats_per_vbyte: 25
+        max_sats_per_vbyte: 976562 # backwards compatible with 1e8*10/1024
+        min_sats_per_vbyte: 2
+
+    gaia:
+      <<: *default-chain
+      chain_id: GAIA
+      cosmos_chain_id: "cosmoshub-4"
+      block_scanner:
+        <<: *default-block-scanner
+        chain_id: GAIA
+        gas_price_resolution: 1_000 # 1,000 uatom
+        observation_flexibility_blocks: 40
+        whitelist_cosmos_assets:
+          - symbol: ATOM
+            decimals: 6
+            denom: uatom
+          - symbol: KUJI
+            decimals: 6
+            denom: ibc/4CC44260793F84006656DD868E017578F827A492978161DA31D7572BCB3F4289
+          - symbol: RKUJI
+            decimals: 6
+            denom: ibc/50A69DC508ACCADE2DAC4B8B09AA6D9C9062FCBFA72BB4C6334367DECD972B06
+          - symbol: FUZN
+            decimals: 6
+            denom: ibc/6BBBB4B63C51648E9B8567F34505A9D5D8BAAC4C31D768971998BE8C18431C26
+          - symbol: WINK
+            decimals: 6
+            denom: ibc/4363FD2EF60A7090E405B79A6C4337C5E9447062972028F5A99FB041B9571942
+          - symbol: NSTK
+            decimals: 6
+            denom: ibc/0B99C4EFF1BD05E56DEDEE1D88286DB79680C893724E0E7573BC369D79B5DDF3
+          - symbol: LVN
+            decimals: 6
+            denom: ibc/6C95083ADD352D5D47FB4BA427015796E5FEF17A829463AD05ECD392EB38D889
+          - symbol: NAMI
+            decimals: 6
+            denom: ibc/4622E82B845FFC6AA8B45C1EB2F507133A9E876A5FEA1BA64585D5F564405453
+          - symbol: AUTO
+            decimals: 6
+            denom: ibc/7D20C448700E7C56DC4577DA46666BA7993AEC6BFA223E67FA23CC4333B28745
+          - symbol: LQDY
+            decimals: 6
+            denom: ibc/CF52BFC8A11248F05151BFEC0FB033C3531E40C7BAFC72E277F49346EF76E981
+          - symbol: XUSK
+            decimals: 6
+            denom: ibc/7BF586544BFE3DB82CE490878249CC22BAD63D85F88E1DAF7EC8857133337180
+      mempool_tx_id_cache_size: 0
+      scanner_leveldb: *default-leveldb
+
+    noble:
+      <<: *default-chain
+      chain_id: NOBLE
+      cosmos_chain_id: "noble-1"
+      block_scanner:
+        <<: *default-block-scanner
+        chain_id: NOBLE
+        gas_price_resolution: 100_000
+        observation_flexibility_blocks: 40
+        whitelist_cosmos_assets:
+          - symbol: USDC
+            decimals: 6
+            denom: uusdc
+          - symbol: USDY
+            decimals: 18
+            denom: ausdy
+          - symbol: EURE
+            decimals: 6
+            denom: ueure
+      mempool_tx_id_cache_size: 0
+      scanner_leveldb: *default-leveldb
+
+    xrp:
+      <<: *default-chain
+      chain_id: XRP
+      solvency_blocks: 10
+      block_scanner:
+        <<: *default-block-scanner
+        chain_id: XRP
+        gas_price_resolution: 100 # drops
+        observation_flexibility_blocks: 40
+        # XRP closes a ledger every ~4s, so retry/timeout budgets are kept far
+        # tighter than the 30s/10 defaults inherited by slower chains. 5s also
+        # matches the xrpl-go rpc client's internal per-request context
+        # deadline, which caps any larger configured value.
+        http_request_timeout: 5s
+        max_http_request_retry: 3
+      mempool_tx_id_cache_size: 0
+      scanner_leveldb: *default-leveldb
+
+    xmr:
+      <<: *default-chain
+      disabled: true
+      chain_id: XMR
+      chain_network: "" # required daemon identity: mocknet, mainnet, stagenet, or testnet
+      min_confirmations: 10
+      signer_backend: "tss" # monero signer backend
+      signer_endpoint: "http://127.0.0.1:8283" # this node's xmr tss signer endpoint
+      signer_authorization_bearer: "" # xmr-frost-signer bearer only; never sent to monerod
+      signer_username: "" # xmr-frost-signer basic auth username (mutually exclusive with bearer)
+      signer_password: "" # xmr-frost-signer basic auth password
+      signer_expected_network: "" # required on every network: mocknet, chainnet, stagenet, or mainnet
+      signer_expected_commit: "" # optional release metadata; enforce the immutable image digest in deployment tooling
+      signer_allow_insecure_http: false # development-only isolated compose escape hatch
+      xmr_consolidation_enabled: true
+      xmr_consolidation_check_interval_blocks: 10
+      xmr_consolidation_cooldown_blocks: 30
+      xmr_consolidation_min_unlocked_outputs: 40
+      xmr_consolidation_target_outputs: 15
+      xmr_consolidation_min_unlocked_atomic: 1000000000000 # 1 XMR in piconero
+      xmr_consolidation_reserve_bps: 50 # 0.50%
+      xmr_consolidation_churn_lookahead_blocks: 720
+      xmr_consolidation_max_retries: 3
+      xmr_consolidation_max_inputs: 8
+      xmr_consolidation_max_lock_bps: 1000 # 10.00%
+      # monitor fail-closed events: log message "xmr tss coordination failed closed"
+      chain_host: "" # monero-wallet-rpc endpoint
+      username: "" # monero-daemon rpc basic auth username (optional)
+      password: "" # monero-daemon rpc basic auth password (optional)
+      wallet_username: "" # monero-wallet-rpc basic auth username (optional; falls back to username)
+      wallet_password: "" # monero-wallet-rpc basic auth password (optional; falls back to password)
+      wallet_authorization_bearer: "" # monero-wallet-rpc bearer token (optional; falls back to authorization_bearer)
+      block_scanner:
+        <<: *default-block-scanner
+        chain_id: XMR
+        block_height_discover_back_off: 30s
+        scan_mempool: false
+      mempool_tx_id_cache_size: 0
+      scanner_leveldb: *default-leveldb
+
+    ltc:
+      <<: *default-chain
+      chain_id: LTC
+      block_scanner:
+        <<: *default-block-scanner
+        max_reorg_rescan_blocks: 288 # 12h
+        chain_id: LTC
+        observation_flexibility_blocks: 3
+        gas_cache_blocks: 10
+        gas_price_resolution: 10 # sats/vbyte
+        scan_mempool: false
+      mempool_tx_id_cache_size: 1_000_000
+      scanner_leveldb: *default-leveldb
+      utxo:
+        <<: *utxo
+        block_cache_count: 600
+        max_sats_per_vbyte: 9765 # backwards compatible with 1e8/10/1024
+        min_sats_per_vbyte: 2
+        estimated_average_tx_size: 250
+
+    bch:
+      <<: *default-chain
+      chain_id: BCH
+      block_scanner:
+        <<: *default-block-scanner
+        max_reorg_rescan_blocks: 72 # 12h
+        chain_id: BCH
+        observation_flexibility_blocks: 3
+      mempool_tx_id_cache_size: 1_000_000
+      scanner_leveldb: *default-leveldb
+      utxo:
+        <<: *utxo
+        block_cache_count: 144
+        max_sats_per_vbyte: 9765 # backwards compatible with 1e8/10/1024
+        min_sats_per_vbyte: 2
+        estimated_average_tx_size: 1500
+        max_mempool_ancestors: 0 # BCH removed ancestor limits in May 2021
+
+    sol:
+      <<: *default-chain
+      signer_cache_expiry: 2h # SOL keysigns embed a recent blockhash (~60s validity); a long window is unnecessary
+      chain_id: SOL
+      block_scanner:
+        <<: *default-block-scanner
+        block_height_discover_back_off: 0.2s
+        max_reorg_rescan_blocks: 0 # solana has guaranteed finality
+        chain_id: SOL
+        observation_flexibility_blocks: 50 # must be positive; SOL scanner solvency skips the tip check
+        gas_cache_blocks: 100
+        gas_price_resolution: 100 # 100 lamports
+        max_gas_limit: 0
+        max_contract_tx_logs: 0
+      mempool_tx_id_cache_size: 0
+      scanner_leveldb: *default-leveldb
+      solvency_blocks: 500
+
+    zec:
+      <<: *default-chain
+      chain_id: ZEC
+      block_scanner:
+        <<: *default-block-scanner
+        # NU7 (ZIP 218) cut the Zcash block target spacing from 75s to 25s at height
+        # 3,543,405 (2026-11-06 02:34 UTC). The common ZEC constant is still 75s: it is
+        # consensus-visible via QuoteSwap and moves only at a coordinated release. With
+        # it bifrost sizes every wall-clock window at a third of its intent in ZEC
+        # blocks: the health gate trips at 10 min of real lag (max_healthy_lag is 30m),
+        # the resume window is 20 min (max_resume_block_lag is 1h), and the observer
+        # flex rollback covers a third of the THORChain window. This node-local override
+        # fixes bifrost now; remove it once the common constant is 25_000.
+        approximate_block_time: 25s
+        # max_reorg_rescan_blocks and block_cache_count are tripled to hold their
+        # wall-clock span (12h and 24h): 576 and 1152 blocks are 4h and 8h post-NU7.
+        max_reorg_rescan_blocks: 1728 # 12h
+        chain_id: ZEC
+        observation_flexibility_blocks: 3
+      mempool_tx_id_cache_size: 1_000_000
+      scanner_leveldb: *default-leveldb
+      utxo:
+        <<: *utxo
+        block_cache_count: 3456
+        max_sats_per_vbyte: 9765 # backwards compatible with 1e8/10/1024
+        min_sats_per_vbyte: 2
+        estimated_average_tx_size: 1
+        max_mempool_ancestors: 0
+
+    sui:
+      <<: *default-chain
+      disabled: true
+      chain_id: SUI
+      block_scanner:
+        <<: *default-block-scanner
+        block_height_discover_back_off: 0.2s
+        max_reorg_rescan_blocks: 0 # sui has guaranteed finality
+        chain_id: SUI
+        observation_flexibility_blocks: 0
+        gas_cache_blocks: 100
+        gas_price_resolution: 10000 # 0.00001 SUI
+        max_gas_limit: 0
+        max_contract_tx_logs: 0
+      mempool_tx_id_cache_size: 0
+      scanner_leveldb: *default-leveldb
+      solvency_blocks: 200
+
+    ada:
+      <<: *default-chain
+      disabled: true
+      chain_id: ADA
+      block_scanner:
+        <<: *default-block-scanner
+        block_height_discover_back_off: 1s
+        max_reorg_rescan_blocks: 2500
+        chain_id: ADA
+        observation_flexibility_blocks: 0
+        gas_cache_blocks: 100
+        gas_price_resolution: 1000 # 1000 lovelace
+        max_gas_limit: 0
+        max_contract_tx_logs: 0
+      mempool_tx_id_cache_size: 0
+      scanner_leveldb: *default-leveldb
+      solvency_blocks: 3
+
+  oracle:
+    log_level: info
+    enabled: false
+    detailed_metrics: false
+  providers:
+    binance:
+      name: binance
+      disabled: false
+      polling_interval: 3s
+      api_endpoints:
+        - https://data-api.binance.vision
+      ws_endpoints:
+        - wss://stream.binance.com:9443/ws
+      pairs:
+        - ATOM/USDT
+        - AVAX/USDT
+        - BCH/USDT
+        - BNB/USDT
+        - BTC/USDT
+        - DOGE/USDT
+        - ETH/USDT
+        - LTC/USDT
+        - RUNE/USDT
+        - SOL/USDT
+        - TRX/USDT
+        - USDC/USDT
+        - XRP/USDT
+        - ZEC/USDT
+      symbol_mapping: []
+
+    bitfinex:
+      name: bitfinex
+      disabled: true
+      polling_interval: 3s
+      api_endpoints:
+        - https://api-pub.bitfinex.com
+      ws_endpoints:
+        - wss://api-pub.bitfinex.com/ws/2
+      pairs:
+        - BTC/USD
+        - ETH/USD
+        - USDT/USD
+        - XRP/USDT
+        - DOGE/USD
+      symbol_mapping:
+        - USDT/USD=tUSTUSD
+        - XRP/USDT=tXRPUST
+
+    bitget:
+      name: bitget
+      disabled: false
+      polling_interval: 2s
+      api_endpoints:
+        - https://api.bitget.com
+      ws_endpoints:
+        - wss://ws.bitget.com/v2/ws/public
+      pairs:
+        - AVAX/USDT
+        - BCH/USDT
+        - BNB/USDT
+        - BTC/USDC
+        - BTC/USDT
+        - DOGE/USDT
+        - ETH/USDT
+        - LTC/USDT
+        - RUNE/USDT
+        - SOL/USDT
+        - XRP/USDT
+      symbol_mapping: []
+
+    bitmart:
+      name: bitmart
+      disabled: false
+      polling_interval: 3s
+      api_endpoints:
+        - https://api-cloud.bitmart.com
+      ws_endpoints:
+        - wss://ws-manager-compress.bitmart.com/api?protocol=1.1
+      pairs:
+        - AVAX/USDT
+        - BTC/USDT
+        - ETH/USDT
+        - RUNE/USDT
+        - ZEC/USDT
+      symbol_mapping: []
+
+    bitstamp:
+      name: bitstamp
+      disabled: false
+      polling_interval: 2s
+      api_endpoints:
+        - https://www.bitstamp.net
+      ws_endpoints: []
+      pairs:
+        - BTC/USD
+        - USDC/USD
+        - USDT/USD
+      symbol_mapping: []
+
+    bybit:
+      name: bybit
+      disabled: false
+      polling_interval: 5s
+      api_endpoints:
+        # check https://bybit-exchange.github.io/docs/v5/guide
+        - https://api.bybit.com
+        - https://api.bytick.com
+      ws_endpoints:
+        - wss://stream.bybit.com/v5/public/spot
+      pairs:
+        - ATOM/USDT
+        - AVAX/USDT
+        - BCH/USDT
+        - BNB/USDT
+        - BTC/USDT
+        - DOGE/USDT
+        - ETH/USDT
+        - LTC/USDT
+        - RUNE/USDT
+        - SOL/USDT
+        - TRX/USDT
+        - USDC/USDT
+        - XRP/USDT
+      symbol_mapping: []
+
+    coinbase:
+      name: coinbase
+      disabled: false
+      polling_interval: 10s
+      api_endpoints:
+        - https://api.exchange.coinbase.com
+      ws_endpoints:
+        - wss://ws-feed.exchange.coinbase.com
+      pairs:
+        - ATOM/USD
+        - AVAX/USD
+        - BCH/USD
+        - BTC/USD
+        - DOGE/USD
+        - ETH/USD
+        - LTC/USD
+        - SOL/USD
+        - USDT/USD
+        - XRP/USD
+        - ZEC/USD
+      symbol_mapping: []
+
+    coinw:
+      name: coinw
+      disabled: false
+      polling_interval: 3s
+      api_endpoints:
+        - https://api.coinw.com
+      ws_endpoints:
+        - wss://ws.futurescw.com
+      pairs:
+        - ATOM/USDT
+        - AVAX/USDT
+        - BCH/USDT
+        - BNB/USDT
+        - BTC/USDT
+        - DOGE/USDT
+        - ETH/USDT
+        - LTC/USDT
+        - SOL/USDT
+        - TRX/USDT
+        - XRP/USDT
+      symbol_mapping: []
+
+    digifinex:
+      name: digifinex
+      disabled: false
+      polling_interval: 3s
+      api_endpoints:
+        - https://openapi.digifinex.com
+      ws_endpoints:
+        - wss://openapi.digifinex.com/ws/v1/
+      pairs:
+        - ATOM/USDT
+        - AVAX/USDT
+        - BNB/USDT
+        - BTC/USDT
+        - DOGE/USDT
+        - ETH/USDT
+        - LTC/USDT
+        - SOL/USDT
+        - TRX/USDT
+        - ZEC/USDT
+      symbol_mapping: []
+
+    crypto:
+      name: crypto
+      disabled: false
+      polling_interval: 3s
+      api_endpoints:
+        - https://api.crypto.com
+      ws_endpoints:
+        - wss://stream.crypto.com/exchange/v1/market
+      pairs:
+        - BTC/USD
+        - ETH/USD
+        - USDT/USD
+        - XRP/USD
+      symbol_mapping: []
+
+    gate:
+      name: gate
+      disabled: false
+      polling_interval: 3s
+      api_endpoints:
+        - https://api.gateio.ws
+      ws_endpoints:
+        - wss://api.gateio.ws/ws/v4/ # slash matters
+      pairs:
+        - ATOM/USDC
+        - BCH/USDT
+        - BNB/USDT
+        - BTC/USDT
+        - DOGE/USDT
+        - ETH/USDT
+        - LTC/USDT
+        - RUNE/USDT
+        - SOL/USDT
+        - TRX/USDT
+        - USDC/USDT
+        - ZEC/USDT
+      symbol_mapping: []
+
+    gemini:
+      name: gemini
+      disabled: false
+      polling_interval: 2s
+      api_endpoints:
+        - https://api.gemini.com
+      ws_endpoints: []
+      pairs:
+        - BTC/USD
+        - ETH/USD
+        - USDC/USD
+        - USDT/USD
+      symbol_mapping: []
+
+    htx:
+      name: htx
+      disabled: false
+      polling_interval: 3s
+      api_endpoints:
+        - https://api.huobi.pro
+        # - https://api-aws.huobi.pro
+      ws_endpoints:
+        - wss://api.huobi.pro/ws
+        # - wss://api-aws.huobi.pro/ws
+      pairs:
+        - ATOM/USDT
+        - AVAX/USDT
+        - BCH/USDT
+        - BNB/USDT
+        - BTC/USDT
+        - ETH/USDT
+        - LTC/USDT
+        - SOL/USDT
+        - TRX/USDT
+        - XRP/USDT
+        - ZEC/USDT
+      symbol_mapping: []
+
+    kraken:
+      name: kraken
+      disabled: false
+      polling_interval: 3s
+      api_endpoints:
+        - https://api.kraken.com
+      ws_endpoints:
+        - wss://ws.kraken.com/v2
+      pairs:
+        - BTC/USD
+        - DOGE/USD
+        - USDC/USDT
+        - USDT/USD
+        - XRP/USD
+        - ZEC/USD
+      symbol_mapping:
+        - USDT/USD=USDTZUSD
+        - BTC/USD=XXBTZUSD
+        - XRP/USD=XRPZUSD
+        - DOGE/USD=XDGUSD
+        - ZEC/USD=XZECZUSD
+
+    kucoin:
+      name: kucoin
+      disabled: false
+      polling_interval: 3s
+      api_endpoints:
+        - https://api.kucoin.com
+      ws_endpoints:
+        - wss://ws-api-spot.kucoin.com
+      pairs:
+        - BCH/USDT
+        - BNB/USDT
+        - DOGE/USDT
+        - LTC/USDT
+        - RUNE/USDT
+        - SOL/USDT
+        - TRX/USDT
+        - XRP/USDT
+        - ZEC/USDT
+      symbol_mapping: []
+
+    lbank:
+      name: lbank
+      disabled: false
+      polling_interval: 3s
+      api_endpoints:
+        - https://api.lbkex.com
+      ws_endpoints:
+        - wss://www.lbkex.net/ws/V2/
+      pairs:
+        - ATOM/USDT
+        - AVAX/USDT
+        - BCH/USDT
+        - BNB/USDT
+        - DOGE/USDT
+        - LTC/USDT
+        - USDC/USDT
+        - SOL/USDT
+        - TRX/USDT
+        - XRP/USDT
+      symbol_mapping: []
+
+    mexc:
+      name: mexc
+      disabled: false
+      polling_interval: 3s
+      api_endpoints:
+        - https://api.mexc.com
+      ws_endpoints: []
+      pairs:
+        - ATOM/USDT
+        - AVAX/USDT
+        - BCH/USDT
+        - BNB/USDT
+        - BTC/USDT
+        - DOGE/USDT
+        - ETH/USDT
+        - LTC/USDT
+        - RUNE/USDT
+        - SOL/USDT
+        - TRX/USDT
+        - USDC/USDT
+        - XRP/USDT
+        - ZEC/USDT
+      symbol_mapping: []
+
+    okx:
+      name: okx
+      disabled: false
+      polling_interval: 3s
+      api_endpoints:
+        - https://www.okx.com
+      ws_endpoints:
+        - wss://ws.okx.com:8443/ws/v5/public
+      pairs:
+        - ATOM/USDT
+        - AVAX/USDT
+        - BCH/USDT
+        - BTC/USDT
+        - DOGE/USDT
+        - ETH/USDT
+        - LTC/USDT
+        - SOL/USDT
+        - TRX/USDT
+        - USDC/USDT
+        - USDT/USD
+        - XRP/USDT
+        - ZEC/USDT
+      symbol_mapping: []
+
+    thorchain:
+      name: thorchain
+      disabled: false
+      polling_interval: 3s
+      api_endpoints:
+        - http://thornode:1317
+      ws_endpoints: []
+      pairs:
+        - RUNE/USD
+      symbol_mapping: []
+
+########################################################################################
+# Thor
+########################################################################################
+
+thor:
+  node_relay_url: https://node-relay-bot.herokuapp.com
+  vault_pubkeys_cutoff_blocks: 1_000_000
+  seed_nodes_endpoint: https://gateway.liquify.com/chain/thorchain_api/thorchain/nodes
+  stagenet_admin_addresses: "sthor1gdq9qejfy33jctztqdrg5v4hvxnytmvjhduacc" # 9R official stagenet
+  api:
+    quote:
+      recommended_min_amount_fee_multiplier: 3 # the multiplier for calculateMinSwapAmount
+      max_lag: 3m
+    pagination:
+      default_page_size: 100
+      max_page_size: 1000
+    logs:
+      # blocks of module logs (all levels, thorchain and cosmos sdk) kept for
+      # /thorchain/logs, 0 disables and leaves existing files in place; the
+      # directory is also capped at 1GiB. Capture records every level whatever
+      # --log_level is, so enabling this adds per-line work (stringify, JSON
+      # encode, a mutex) to block execution proportional to debug log volume:
+      # prefer a non-validating node. /thorchain/logs is served unauthenticated
+      # on the api port and reads off the state disk, so do not leave this on
+      # with the api port publicly reachable.
+      retain_blocks: 0
+    # Node-local cache of read-query responses (CometBFT abci_query, gRPC, and
+    # REST through either), keyed by block height: repeated identical queries
+    # for one height are computed once and served from memory, and a request
+    # without a height uses the latest committed height, so a new block is never
+    # answered with the previous block's data. Only successful responses of
+    # deterministic queries are kept (thorchain, wasm, bank, auth, denom,
+    # scheduler; not tx/simulate/broadcast, comet block or node endpoints,
+    # keysign/keygen, or proofs). Quotes are only reused while the latest block
+    # is within quote.max_lag. Queries from inside the state machine (CosmWasm
+    # contracts) never use it. max_bytes caps the cached responses by their
+    # encoded size (gRPC responses are held as wire bytes and decoded per
+    # caller), evicting least recently used entries.
+    query_cache:
+      enabled: true
+      max_bytes: 134_217_728 # 128 MiB
+  telemetry:
+    slash_points: false
+    price_per_node: false
+    trace_managers: false
+    trace_handlers: false
+    trace_contracts: false
+    trace_payloads: false
+
+  # these suppress stdout only: api.logs capture records a line before the
+  # filter runs, so a filtered module still appears in /thorchain/logs
+  log_filter:
+    modules:
+      - api-server
+      - consensus
+      - evidence
+      - mempool
+      - p2p
+      - pex
+      - rpc
+      - rpc-server
+      - txindex
+      - x/bank
+    messages:
+      - executed block
+      - commit synced
+
+  auto_state_sync:
+    enabled: false
+    block_buffer: 150_000
+    peers:
+      - 8c25390487996c8b32e3c0b6defb56e74d337bca@thor-statesync-1.liquify.com:17146
+  cosmos:
+    pruning: nothing
+    halt_height: 0
+    min_retain_blocks: 0
+    telemetry:
+      enabled: false
+      prometheus_retention_time: 600
+    api:
+      enable: true
+      enabled_unsafe_cors: true
+      enabled_swagger: true
+      address: tcp://0.0.0.0:1317
+      # When the gRPC server is enabled, route REST (grpc-gateway) queries
+      # through it in-process, off the comet ABCI query path whose global lock
+      # serializes queries behind block execution. With grpc.enable false
+      # (default) REST queries use the legacy ABCI path regardless; set false to
+      # keep ABCI routing even with the gRPC server running.
+      query_via_grpc: true
+    # Enabling gRPC also reroutes REST queries via api.query_via_grpc above.
+    # External exposure is governed by the operator's published ports.
+    grpc:
+      enable: false
+      address: 0.0.0.0:9090
+    ebifrost:
+      enable: true
+      address: 127.0.0.1:50051
+      cache_item_ttl: 30m
+    state_sync:
+      snapshot_interval: 0
+      snapshot_keep_recent: 2
+    # Node-local app-hash divergence diagnostics: per-block store digests in
+    # <home>/data/divergence/digests.log, the last retain_blocks write sets, and
+    # a crash bundle in <home>/divergence on any consensus failure or blocksync
+    # app hash mismatch.
+    # reference_api is an optional THORNode API (e.g. http://host:1317) the
+    # crash hook diffs against. Never changes state or gas.
+    divergence:
+      enabled: true
+      retain_blocks: 20
+      reference_api: ""
+    wasm:
+      query_gas_limit: 3000000
+      memory_cache_size: 100
+  tendermint:
+    log:
+      level: info
+      format: plain
+    rpc:
+      listen_address: "" # set dynamically
+      cors_allowed_origin: "*"
+      experimental_subscription_buffer_size: 200
+      experimental_websocket_write_buffer_size: 200
+    p2p:
+      listen_address: "" # set dynamically
+      seeds: "" # set dynamically
+      external_address: ""
+      persistent_peers: ""
+      addr_book_strict: false
+      pex: true
+      max_num_inbound_peers: 40
+      max_num_outbound_peers: 10
+      allow_duplicate_ip: true
+    consensus:
+      timeout_commit: 5s
+      # these can be set to 1ms temporarily to recover from consensus failure faster
+      timeout_propose_delta: 500ms
+      timeout_prevote_delta: 500ms
+      timeout_precommit_delta: 500ms
+    state_sync:
+      enable: false
+      # Must be archive nodes. Liquify will be the trusted source by default.
+      rpc_servers: https://gateway.liquify.com/chain/thorchain_rpc,https://gateway.liquify.com/chain/thorchain_rpc
+      trust_height: 0
+      trust_hash: ""
+      trust_period: 360h0m0s
+    instrumentation:
+      prometheus: true

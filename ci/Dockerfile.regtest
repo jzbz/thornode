@@ -1,0 +1,38 @@
+ARG DOCKER_MIRROR=
+FROM ${DOCKER_MIRROR}golang:1.26.12
+
+# hadolint ignore=DL3008,DL4006
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+    curl git jq make protobuf-compiler xz-utils sudo python3-pip \
+    && rm -rf /var/cache/apt/lists
+
+ENV GOBIN=/go/bin
+ENV GOPATH=/go
+ENV GOOS=linux
+# tss-lib-private is a private GitLab subgroup repo; skip proxy.golang.org/sumdb
+# so `go mod download` resolves it via the git insteadOf below.
+ENV GOPRIVATE=gitlab.com/thorchain/tss/tss-lib-private.git
+
+RUN mkdir /regtest
+
+WORKDIR /app
+COPY go.mod go.sum ./
+COPY third_party/cosmos-evm third_party/cosmos-evm
+# Authenticate the private fetch with the go_private_auth BuildKit secret
+# ("user:token", chosen by scripts/ci-go-private-auth.sh in CI).
+# required=false keeps local `make` builds working without it.
+# File-based mount instead of env= so hadolint 2.12.1-beta can parse the RUN.
+RUN --mount=type=secret,id=go_private_auth,required=false \
+    if [ -s /run/secrets/go_private_auth ]; then \
+      git config --global url."https://$(cat /run/secrets/go_private_auth)@gitlab.com/thorchain/tss/".insteadOf "https://gitlab.com/thorchain/tss/"; \
+    fi && \
+    go mod download && \
+    rm -f /root/.gitconfig
+
+COPY . .
+
+ARG COMMIT=unknown
+ARG GARBLE=
+
+RUN --mount=type=cache,target=/root/.cache/go-build make _build-test-regression GARBLE=$GARBLE
