@@ -2,7 +2,7 @@
 
 ## Overview
 
-This proposal integrates **Decred (`DCR`)** as a native L1 chain on THORChain using a dedicated Bifrost client (`bifrost/pkg/chainclients/decred/`) backed by a single-container `dcrd --txindex` full node over HTTPS TLS (`rpc.cert`) and an embedded LevelDB `VaultUTXOStore` verified via O(1) consensus `gettxout`.
+This proposal integrates **Decred (`DCR`)** as a native L1 chain on THORChain using a dedicated Bifrost client (`bifrost/pkg/chainclients/decred/`) backed by a single-container `dcrd` `release-v2.1.7` (`e07b56553d6d6af84aa139e33b4f6368c55c9d2d`) `--txindex` full node over HTTPS TLS (`rpc.cert`) and an embedded LevelDB `VaultUTXOStore` (with automatic cold-join `BackfillVaults`) verified via O(1) consensus `gettxout`.
 
 ## Key Protocol Parameters
 
@@ -17,7 +17,7 @@ This proposal integrates **Decred (`DCR`)** as a native L1 chain on THORChain us
 | Estimated Tx Size | `1,500` bytes | Gives `MaxGas = (3/2) * 1500 * 10 = 22,500` atoms, covering 10-input P2PKH outbounds |
 | Block Time | `300,000` ms (5 min) | Matches Decred's target block spacing |
 | Default Coinbase | `5.0` DCR | Approximate total block emission (PoW + PoS + Treasury) for quote confirmation estimates |
-| Solvency Cadence | `2` blocks (~10 min) | Matches BTC/BCH cadence |
+| Solvency Cadence | `2` blocks (~10 min) | Matches BTC/BCH cadence; implements `blockscanner.SolvencyHeightSource` (`SolvencyReportHeight`) because `GetAccount` queries live consensus UTXOs |
 | Activation Path | `EnableDCRChain` Mimir | Disabled by default (`disabled: true`); aligned 20-block `MsgNetworkFee` heartbeat keeps readiness proofs fresh |
 
 ## Hybrid PoW/PoS `VoteBits` Security Architecture
@@ -32,11 +32,15 @@ The Decred client defends against this across two independent layers:
    - Only `TxTreeRegular` (`tree == 0`) outputs with `ScriptVersion == 0` are parsed; stake-tree transactions (`RawSTx`) are ignored.
    - `GetVerifiedUTXOs` requires consensus `gettxout(txid, vout, 0, false)` with `Confirmations >= 2` so unvoted tip UTXOs (`confirmations == 1`) are never spent or counted in solvency.
 
-2. **Layer 2 — Live `VoteBits` Finality & Signer-Cache Verification (`core/finality.go`):**
+2. **Layer 2 — Live `VoteBits` Finality, Checkpoints & Signer-Cache Verification (`core/finality.go`, `signer.go`):**
    - `ConfirmationCountReady` re-verifies every ready observation against live `dcrd` headers (`hdrC.NextHash.VoteBits & 0x0001 != 0`) using a 1-second-bounded async lookup cache, detecting both mempool-reinjected and post-eviction `--txindex` disapprovals and emitting `ErrataBlock`.
-   - `VerifyTxPresence` applies the same `VoteBits` check during `SkipSignerCache-DCR` verification so disapproved outbounds are never misclassified as canonical.
+   - `VerifyTxPresence` applies the same `VoteBits` check (plus a mempool re-check on disapproval) during `SkipSignerCache-DCR` verification so disapproved outbounds are never misclassified as canonical.
+   - Round-7 checkpoints strictly verify every checkpointed input via `gettxout` and abort `SignTx` if any input is spent rather than rebuilding a replacement transaction.
 
 ## Testing & Verification
 
-- Unit tests (`-race`) for `common/` (mocknet + mainnet + address fuzzers), `config/`, `decred/rpc/` (`73.1%` coverage), and `decred/core/` (`71.1%` coverage).
-- Live 6-scenario regnet `VoteBits` disapproval suite against `dcrd --regnet --txindex` over HTTPS TLS covering direct disapproval, voting-block replacement (`B[h+1] -> B[h+1]'`), re-mining of disapproved inbounds, disapproved vault outbounds, unvoted tip UTXO exclusion, and high-S normalized multi-input outbound signing.
+- Unit tests (`go test -race`) for `common/` (mocknet + mainnet + address fuzzers), `config/`, `decred/rpc/` (**`95.8%`** coverage), `decred/core/` (**`85.5%`** coverage; **`86.9%`** combined), and `test/simulation/pkg/decred/wallet`.
+- Live 7-scenario regnet `VoteBits` disapproval suite against source-built `dcrd v2.1.7` (`--regnet --txindex` over HTTPS TLS) covering direct disapproval, voting-block replacement (`B[h+1] -> B[h+1]'` with `--txindex Confirmations=4` and `VerifyTxPresence == TxPresenceNotFound`), re-mining of disapproved inbounds, disapproved vault outbounds, unvoted tip UTXO exclusion, forced High-S normalized multi-input outbound signing (`250`-byte `OP_PUSHDATA1` memo), cold-join `BackfillVaults` parity, and live 3-input `TxModeConsolidate`.
+- Live mocknet `regnet-voter` + `test/simulation/pkg/decred/wallet` E2E against `dcrd --regnet --txindex` (bootstrapping past `StakeValidationHeight = 144`, testing `POST /disapprove-next`, and settling `250`-byte `OP_RETURN` transfers) plus `test/regression/suites/dcr/` YAML suites (`dcr-enable`, `dcr-swaps`, `dcr-liquidity`).
+- Live read-only mainnet SDK smoke tests against `https://data.dcr.pw` and `https://dcrdata.org` covering `@xchainjs/xchain-decred` and SwapKit `Chain.Decred` (`getBalance`, UTXO fetch, `getFeeRates`, read-only `OP_RETURN` tx construction, rawtx roundtrip, and primary-to-secondary failover).
+- Remaining gates before mainnet: THORNode CI build with `tss-lib-private`, full Docker mocknet simulation run, independent security audit, and Stagenet burn-in.

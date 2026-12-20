@@ -478,7 +478,17 @@ func VerifyTxPresence(ctx context.Context, client rpc.DCRRPC, txid string) TxPre
 	}
 	if (hdrNext.VoteBits & VoteBitsApprovedMask) == 0 {
 		// Stakeholder-disapproved regular tree: outputs were rolled back even
-		// though dcrd --txindex reports positive confirmations.
+		// though dcrd --txindex reports positive confirmations. Double-check
+		// mempool in case dcrd re-queued the tx after disapproval.
+		mempoolTxs, mErr := client.GetRawMempool(ctx)
+		if mErr != nil {
+			return TxPresenceAmbiguous
+		}
+		for _, id := range mempoolTxs {
+			if strings.EqualFold(id, txid) {
+				return TxPresenceFound
+			}
+		}
 		return TxPresenceNotFound
 	}
 	return TxPresenceFound

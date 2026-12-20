@@ -169,3 +169,144 @@ func TestBackfillVaultsSkipsDisapprovedBlocks(t *testing.T) {
 		t.Fatalf("expected backfill height 21, got %d, %v", bh, err)
 	}
 }
+
+func TestStoreEdgeCasesPruningAndBackfillCancel(t *testing.T) {
+	if _, err := NewStore(nil); err == nil {
+		t.Fatalf("expected NewStore(nil) to fail")
+	}
+	store := newTestStore(t)
+	if err := store.SaveBlockMeta(nil); err == nil {
+		t.Fatalf("expected SaveBlockMeta(nil) to fail")
+	}
+	if fee, sz, err := store.GetTransactionFee(); err != nil || fee != 0 || sz != 0 {
+		t.Fatalf("expected (0, 0, nil) when no fee recorded, got (%d, %d, %v)", fee, sz, err)
+	}
+	if bh, err := store.GetVaultBackfillHeight("never"); err != nil || bh != 0 {
+		t.Fatalf("expected backfill height 0 when absent, got %d, %v", bh, err)
+	}
+
+	// BlockMeta CRUD + PruneBlockMeta (with and without allow predicate) + DeleteBlockMeta.
+	for _, h := range []int64{10, 11, 12, 15} {
+		bm := &BlockMeta{Height: h, BlockHash: makeFakeTxID(byte(h))}
+		bm.AddSelfTransaction(makeFakeTxID(byte(h + 100)))
+		bm.AddCustomerTransaction(makeFakeTxID(byte(h + 100))) // ignored since already in SelfTransactions
+		bm.AddCustomerTransaction(makeFakeTxID(byte(h + 200)))
+		if !bm.TransactionHashExists(makeFakeTxID(byte(h+100))) || !bm.TransactionHashExists(makeFakeTxID(byte(h+200))) || bm.TransactionHashExists("nope") {
+			t.Fatalf("BlockMeta.TransactionHashExists mismatch")
+		}
+		if err := store.SaveBlockMeta(bm); err != nil {
+			t.Fatalf("SaveBlockMeta(%d): %v", h, err)
+		}
+	}
+	if err := store.DeleteBlockMeta(12); err != nil {
+		t.Fatalf("DeleteBlockMeta(12): %v", err)
+	}
+	if bm, err := store.GetBlockMeta(12); err != nil || bm != nil {
+		t.Fatalf("expected deleted BlockMeta 12 to be nil, got %+v, %v", bm, err)
+	}
+	if err := store.PruneBlockMeta(15, func(bm *BlockMeta) bool { return bm.Height == 10 }); err != nil {
+		t.Fatalf("PruneBlockMeta filtered: %v", err)
+	}
+	metas, err := store.GetBlockMetas()
+	if err != nil || len(metas) != 2 || metas[0].Height != 11 || metas[1].Height != 15 {
+		t.Fatalf("expected heights [11, 15], got %+v, %v", metas, err)
+	}
+	if err := store.PruneBlockMeta(10, nil); err != nil {
+		t.Fatalf("PruneBlockMeta no-op: %v", err)
+	}
+
+	// ObservedTx, TxBlock, and MempoolTx duplicate/untrack/prune paths.
+	tx1, tx2 := makeFakeTxID(0xd1), makeFakeTxID(0xd2)
+	if added, err := store.TrackObservedTx(tx1, 10); err != nil || !added {
+		t.Fatalf("TrackObservedTx first: (%v, %v)", added, err)
+	}
+	if added, err := store.TrackObservedTx(tx1, 10); err != nil || added {
+		t.Fatalf("TrackObservedTx duplicate: (%v, %v)", added, err)
+	}
+	_, _ = store.TrackObservedTx(tx2, 20)
+	if err := store.PruneObservedTxBeforeHeight(15); err != nil {
+		t.Fatalf("PruneObservedTxBeforeHeight: %v", err)
+	}
+	if has, _ := store.IsObservedTx(tx1); has {
+		t.Fatalf("expected tx1 pruned")
+	}
+	if has, _ := store.IsObservedTx(tx2); !has {
+		t.Fatalf("expected tx2 retained")
+	}
+
+	_ = store.SaveTxBlock(tx1, TxBlock{Height: 10, BlockHash: "h10", RecordedAt: 10})
+	_ = store.SaveTxBlock(tx2, TxBlock{Height: 20, BlockHash: "h20", RecordedAt: 20})
+	if err := store.PruneTxBlocksBeforeHeight(15); err != nil {
+		t.Fatalf("PruneTxBlocksBeforeHeight: %v", err)
+	}
+	if tb, _ := store.GetTxBlock(tx1); tb != nil {
+		t.Fatalf("expected tx1 TxBlock pruned")
+	}
+	if tb, _ := store.GetTxBlock(tx2); tb == nil || tb.Height != 20 {
+		t.Fatalf("expected tx2 TxBlock retained, got %+v", tb)
+	}
+
+	if added, err := store.TrackMempoolTx(tx1); err != nil || !added {
+		t.Fatalf("TrackMempoolTx first: (%v, %v)", added, err)
+	}
+	if added, err := store.TrackMempoolTx(tx1); err != nil || added {
+		t.Fatalf("TrackMempoolTx dup: (%v, %v)", added, err)
+	}
+	_, _ = store.TrackMempoolTx(tx2)
+	if err := store.UntrackMempoolTx(tx1); err != nil {
+		t.Fatalf("UntrackMempoolTx: %v", err)
+	}
+	if err := store.PruneMempoolTx(func(id string) bool { return id == tx2 }); err != nil {
+		t.Fatalf("PruneMempoolTx: %v", err)
+	}
+	if added, err := store.TrackMempoolTx(tx2); err != nil || !added {
+		t.Fatalf("expected tx2 re-trackable after prune")
+	}
+
+	// Intra-block create+spend, rescan preserves SpentHeight, and GetVerifiedUTXOs filters.
+	params := chaincfg.RegNetParams()
+	_, vaultAddr, vaultScript := testKeyAndAddr(t, 0x65, params)
+	intraTx := makeFakeTxID(0xe1)
+	if err := store.RecordApprovedBlockUTXOs(30, []UTXO{
+		{TxID: intraTx, Vout: 0, Tree: wire.TxTreeRegular, Address: vaultAddr, Value: 1_0000_0000, ScriptPubKey: vaultScript, ScriptVersion: 0, Height: 30},
+	}, []OutPoint{{TxID: intraTx, Vout: 0}}); err != nil {
+		t.Fatalf("intra-block spend: %v", err)
+	}
+	// Rescanning the same created UTXO must preserve its spent state.
+	if err := store.RecordApprovedBlockUTXOs(30, []UTXO{
+		{TxID: intraTx, Vout: 0, Tree: wire.TxTreeRegular, Address: vaultAddr, Value: 1_0000_0000, ScriptPubKey: vaultScript, ScriptVersion: 0, Height: 30},
+	}, nil); err != nil {
+		t.Fatalf("rescan spent utxo: %v", err)
+	}
+	if unspent, err := store.ListIndexedUnspent(vaultAddr); err != nil || len(unspent) != 0 {
+		t.Fatalf("expected 0 unspent after intra-block spend, got %d, %v", len(unspent), err)
+	}
+
+	// GetVerifiedUTXOs excludes version!=0, spent (nil), and clamps minConfirmations<2.
+	txGood := makeFakeTxID(0xe2)
+	txBadVer := makeFakeTxID(0xe3)
+	txGone := makeFakeTxID(0xe4)
+	_ = store.RecordApprovedBlockUTXOs(31, []UTXO{
+		{TxID: txGood, Vout: 0, Tree: wire.TxTreeRegular, Address: vaultAddr, Value: 1_0000_0000, ScriptPubKey: vaultScript, ScriptVersion: 0, Height: 31},
+		{TxID: txBadVer, Vout: 0, Tree: wire.TxTreeRegular, Address: vaultAddr, Value: 2_0000_0000, ScriptPubKey: vaultScript, ScriptVersion: 0, Height: 31},
+		{TxID: txGone, Vout: 0, Tree: wire.TxTreeRegular, Address: vaultAddr, Value: 3_0000_0000, ScriptPubKey: vaultScript, ScriptVersion: 0, Height: 31},
+	}, nil)
+	mock := newMockRPC()
+	mock.txouts[txGood+":0"] = &dcrtypes.GetTxOutResult{Confirmations: 2, Value: 1.0, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Version: 0, Hex: hex.EncodeToString(vaultScript)}}
+	mock.txouts[txBadVer+":0"] = &dcrtypes.GetTxOutResult{Confirmations: 5, Value: 2.0, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Version: 1, Hex: hex.EncodeToString(vaultScript)}}
+	// txGone absent => nil from mock.GetTxOut
+	verified, err := store.GetVerifiedUTXOs(context.Background(), mock, vaultAddr, 0)
+	if err != nil || len(verified) != 1 || verified[0].TxID != txGood {
+		t.Fatalf("expected only txGood, got %+v, %v", verified, err)
+	}
+
+	// BackfillVaults no-op & context cancellation.
+	if err := store.BackfillVaults(context.Background(), mock, params, nil, 1, 10); err != nil {
+		t.Fatalf("empty vaults backfill should succeed: %v", err)
+	}
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := store.BackfillVaults(cancelledCtx, mock, params, map[string]struct{}{vaultAddr: {}}, 0, 5); err == nil {
+		t.Fatalf("expected cancelled context error in BackfillVaults")
+	}
+}

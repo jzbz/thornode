@@ -319,3 +319,193 @@ func TestClientRetryAndErrorClassification(t *testing.T) {
 		t.Fatalf("expected out-of-range to match IsBlockNotFoundErr")
 	}
 }
+
+func TestClientExtendedCoverageAndErrorPaths(t *testing.T) {
+	// 1. NewClient validation errors.
+	if _, err := NewClient(Config{}); err == nil {
+		t.Fatalf("expected error for empty host")
+	}
+	if _, err := NewClient(Config{Host: "127.0.0.1:9109", TLSCertPath: "/nonexistent/rpc.cert"}); err == nil {
+		t.Fatalf("expected error for missing TLS cert file")
+	}
+	// Host without scheme defaults to http:// (or https:// when TLSCertPath is set).
+	cPlain, err := NewClient(Config{Host: "127.0.0.1:9109"})
+	if err != nil || cPlain.endpoint != "http://127.0.0.1:9109" {
+		t.Fatalf("expected default http endpoint, got %q, %v", cPlain.endpoint, err)
+	}
+
+	// 2. GetBlockVerbose, GetBlockChainInfo, null result, out==nil, HTTP 503 retry, HTTP 401 non-retry, invalid JSON, empty body.
+	var retry503 atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpcRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "getblock":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{"hash": req.Params[0], "height": 55, "tx": []string{"t1"}},
+				"error":  nil,
+				"id":     req.ID,
+			})
+		case "getblockchaininfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{"chain": "regnet", "blocks": 55},
+				"error":  nil,
+				"id":     req.ID,
+			})
+		case "nullmethod":
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": nil, "error": nil, "id": req.ID})
+		case "badjson":
+			_, _ = w.Write([]byte("{not-json"))
+		case "emptybody":
+			w.WriteHeader(http.StatusOK)
+		case "unmarshalmismatch":
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "not-an-int", "error": nil, "id": req.ID})
+		case "retry503":
+			if retry503.Add(1) < 2 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("service unavailable"))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": 99, "error": nil, "id": req.ID})
+		case "unauth401":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("unauthorized"))
+		case "warmup":
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": nil,
+				"error":  map[string]any{"code": errRPCInWarmup, "message": "warming up"},
+				"id":     req.ID,
+			})
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("bad method"))
+		}
+	}))
+	defer ts.Close()
+
+	c, err := NewClient(Config{
+		Host:           ts.URL,
+		Timeout:        2 * time.Second,
+		MaxRetries:     2,
+		InitialBackoff: 5 * time.Millisecond,
+		MaxBackoff:     10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	ctx := context.Background()
+
+	blk, err := c.GetBlockVerbose(ctx, "0000hash")
+	if err != nil || blk.Height != 55 || len(blk.Tx) != 1 {
+		t.Fatalf("GetBlockVerbose: %+v, %v", blk, err)
+	}
+	info, err := c.GetBlockChainInfo(ctx)
+	if err != nil || info.Blocks != 55 {
+		t.Fatalf("GetBlockChainInfo: %+v, %v", info, err)
+	}
+	// Nil ctx + out==nil + null result paths.
+	if err := c.Call(nil, "nullmethod", nil, nil); err != nil { //nolint:staticcheck
+		t.Fatalf("Call nil out: %v", err)
+	}
+	var dst int
+	if err := c.Call(ctx, "nullmethod", nil, &dst); err != nil {
+		t.Fatalf("Call null result: %v", err)
+	}
+	if err := c.Call(ctx, "unmarshalmismatch", nil, &dst); err == nil {
+		t.Fatalf("expected unmarshal mismatch error")
+	}
+	if err := c.Call(ctx, "badjson", nil, &dst); err == nil {
+		t.Fatalf("expected invalid json error")
+	}
+	if err := c.Call(ctx, "emptybody", nil, &dst); err == nil {
+		t.Fatalf("expected empty body error")
+	}
+	if err := c.Call(ctx, "retry503", nil, &dst); err != nil || dst != 99 {
+		t.Fatalf("expected 503 retry recovery to 99, got %d, %v", dst, err)
+	}
+	err = c.Call(ctx, "unauth401", nil, &dst)
+	if err == nil || !errors.As(err, new(*httpStatusError)) || err.Error() == "" {
+		t.Fatalf("expected httpStatusError on 401, got %v", err)
+	}
+
+	// Context cancellation during warmup backoff.
+	cSlow, _ := NewClient(Config{
+		Host:           ts.URL,
+		Timeout:        2 * time.Second,
+		MaxRetries:     3,
+		InitialBackoff: 200 * time.Millisecond,
+		MaxBackoff:     500 * time.Millisecond,
+	})
+	cancelCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancel()
+	if err := cSlow.Call(cancelCtx, "warmup", nil, &dst); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded during backoff, got %v", err)
+	}
+
+	// Exercise error branches on every typed RPC wrapper against a dedicated failing server.
+	tsErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("forced failure"))
+	}))
+	defer tsErr.Close()
+	cErr, _ := NewClient(Config{Host: tsErr.URL, MaxRetries: 0, InitialBackoff: time.Millisecond})
+	if _, err := cErr.GetBlockCount(ctx); err == nil {
+		t.Fatalf("expected error on GetBlockCount")
+	}
+	if _, err := cErr.GetBestBlockHash(ctx); err == nil {
+		t.Fatalf("expected error on GetBestBlockHash")
+	}
+	if _, err := cErr.GetBlockHash(ctx, 1); err == nil {
+		t.Fatalf("expected error on GetBlockHash")
+	}
+	if _, err := cErr.GetBlockHeaderVerbose(ctx, "x"); err == nil {
+		t.Fatalf("expected error on GetBlockHeaderVerbose")
+	}
+	if _, err := cErr.GetBlockVerboseTx(ctx, "x"); err == nil {
+		t.Fatalf("expected error on GetBlockVerboseTx")
+	}
+	if _, err := cErr.GetBlockVerbose(ctx, "x"); err == nil {
+		t.Fatalf("expected error on GetBlockVerbose")
+	}
+	if _, err := cErr.GetTxOut(ctx, "x", 0, 0, false); err == nil {
+		t.Fatalf("expected error on GetTxOut")
+	}
+	if _, err := cErr.GetBlockSubsidy(ctx, 1, 5); err == nil {
+		t.Fatalf("expected error on GetBlockSubsidy")
+	}
+	if _, err := cErr.GetRawMempool(ctx); err == nil {
+		t.Fatalf("expected error on GetRawMempool")
+	}
+	if _, err := cErr.SendRawTransaction(ctx, "00", true); err == nil {
+		t.Fatalf("expected error on SendRawTransaction")
+	}
+	if _, err := cErr.GetBlockChainInfo(ctx); err == nil {
+		t.Fatalf("expected error on GetBlockChainInfo")
+	}
+	// Error classification edge cases.
+	if isRetryableRPCError(nil) || isRetryableRPCError(context.Canceled) {
+		t.Fatalf("nil and context.Canceled must not be retryable")
+	}
+	if IsTxNotFoundErr(errors.New("plain")) || IsTxNotFoundErr(&dcrjson.RPCError{Code: -1, Message: "transaction not found"}) {
+		t.Fatalf("unexpected IsTxNotFoundErr match")
+	}
+	if IsTxNotFoundErr(&dcrjson.RPCError{Code: dcrjson.ErrRPCNoTxInfo, Message: "some other error"}) {
+		t.Fatalf("unmatched -5 message must not match IsTxNotFoundErr")
+	}
+	if IsBlockNotFoundErr(errors.New("plain")) ||
+		!IsBlockNotFoundErr(&dcrjson.RPCError{Code: dcrjson.ErrRPCBlockNotFound, Message: "Block not found"}) ||
+		!IsBlockNotFoundErr(&dcrjson.RPCError{Code: dcrjson.ErrRPCInvalidParameter, Message: "height out of range"}) ||
+		IsBlockNotFoundErr(&dcrjson.RPCError{Code: -999, Message: "Block not found"}) {
+		t.Fatalf("IsBlockNotFoundErr classification mismatch")
+	}
+	if IsDuplicateTxErr(errors.New("plain")) || IsDuplicateTxErr(&dcrjson.RPCError{Code: -26, Message: "insufficient fee"}) {
+		t.Fatalf("unexpected IsDuplicateTxErr match")
+	}
+	if ClassifyLookupError("act", nil) != nil {
+		t.Fatalf("ClassifyLookupError(nil) must return nil")
+	}
+	if !errors.Is(ClassifyLookupError("act", &dcrjson.RPCError{Code: dcrjson.ErrRPCInternal.Code, Message: "boom"}), ErrRetryableLookup) {
+		t.Fatalf("internal RPC error must be ErrRetryableLookup")
+	}
+}

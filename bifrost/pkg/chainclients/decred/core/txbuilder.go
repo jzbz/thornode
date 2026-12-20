@@ -288,13 +288,22 @@ func BuildUnsignedTx(req TxBuildRequest, mode TxBuildMode) (*UnsignedTx, error) 
 	if capped && maxInputs == 0 {
 		return nil, fmt.Errorf("max gas %d atoms is below minimum relay fee for even 1 input", req.MaxGasAtoms)
 	}
+	if mode == TxModeConsolidate && maxInputs == 0 {
+		limit := req.MaxUTXOsToSpend
+		if limit <= 0 {
+			limit = MaxUTXOsToSpend
+		}
+		maxInputs = limit
+	}
 
 	targetAmt := req.AmountAtoms
-	if req.MaxGasAtoms > 0 {
-		targetAmt += req.MaxGasAtoms
-	} else {
-		est1 := EstimateTxSize(1, len(destScript), req.Memo, mode != TxModeConsolidate)
-		targetAmt += uint64(est1) * gasRate
+	if mode != TxModeConsolidate {
+		if req.MaxGasAtoms > 0 {
+			targetAmt += req.MaxGasAtoms
+		} else {
+			est1 := EstimateTxSize(1, len(destScript), req.Memo, true)
+			targetAmt += uint64(est1) * gasRate
+		}
 	}
 
 	selected := SelectUTXOs(req.UTXOs, targetAmt, req.MaxUTXOsToSpend, maxInputs, DustThresholdAtoms)

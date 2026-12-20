@@ -45,6 +45,11 @@ const (
 	// 20 Decred blocks ~= 100 minutes; aligned on fetchHeight so every validator
 	// votes on the exact same height.
 	dcrNetworkFeeHeartbeatBlocks int64 = 20
+
+	// defaultVaultBackfillLookback bounds initial VaultUTXOStore backfill when a
+	// validator joins mid-churn with StartBlockHeight == 0 (~15 days of 5-minute
+	// Decred blocks, spanning multiple vault churns without scanning from genesis).
+	defaultVaultBackfillLookback int64 = 4320
 )
 
 // Client is THORChain's Bifrost ChainClient for Decred (DCR).
@@ -84,15 +89,19 @@ type Client struct {
 	signerLock            *sync.Mutex
 	vaultLocks            map[string]*sync.Mutex
 	txBlockLock           sync.Mutex
+	backfillMu            sync.Mutex
+	backfillCtx           context.Context
+	backfillCancel        context.CancelFunc
 	consolidateInProgress *atomic.Bool
 	stopchan              chan struct{}
 	stopOnce              sync.Once
 }
 
 var (
-	_ chainclienttypes.ChainClient     = (*Client)(nil)
-	_ blockscanner.BlockScannerFetcher = (*Client)(nil)
-	_ reporter.ChainClient             = (*Client)(nil)
+	_ chainclienttypes.ChainClient      = (*Client)(nil)
+	_ blockscanner.BlockScannerFetcher  = (*Client)(nil)
+	_ blockscanner.SolvencyHeightSource = (*Client)(nil)
+	_ reporter.ChainClient              = (*Client)(nil)
 )
 
 // NewClient constructs a new Decred Bifrost ChainClient.
@@ -154,6 +163,7 @@ func NewClient(
 	}
 
 	params := core.ChainParams(common.CurrentChainNetwork)
+	backfillCtx, backfillCancel := context.WithCancel(context.Background())
 	c := &Client{
 		logger:                logger,
 		cfg:                   cfg,
@@ -169,6 +179,8 @@ func NewClient(
 		wg:                    &sync.WaitGroup{},
 		signerLock:            &sync.Mutex{},
 		vaultLocks:            make(map[string]*sync.Mutex),
+		backfillCtx:           backfillCtx,
+		backfillCancel:        backfillCancel,
 		consolidateInProgress: atomic.NewBool(false),
 		stopchan:              make(chan struct{}),
 	}
@@ -238,6 +250,9 @@ func (c *Client) Start(
 
 // Stop gracefully halts TSS keysign, the block scanner, finality waiters, and consolidation.
 func (c *Client) Stop() {
+	if c.backfillCancel != nil {
+		c.backfillCancel()
+	}
 	c.blockScanner.Stop()
 	c.tssKeySigner.Stop()
 	if c.finality != nil {
@@ -295,6 +310,12 @@ func (c *Client) GetLatestTxForVault(vault string) (string, string, error) {
 // IsBlockScannerHealthy reports block scanner health.
 func (c *Client) IsBlockScannerHealthy() bool {
 	return c.blockScanner.IsHealthy()
+}
+
+// SolvencyReportHeight labels Decred solvency reports with chainHeight because
+// GetAccount reads the live consensus UTXO set rather than historical state.
+func (c *Client) SolvencyReportHeight(_, chainHeight int64) int64 {
+	return chainHeight
 }
 
 // GetGasEstimateForSolvency returns the solvency gas buffer (3 * txSize * feeRate).
@@ -452,6 +473,10 @@ func (c *Client) FetchTxs(fetchHeight, chainHeight int64) (types.TxIn, error) {
 	vaults, err := c.vaultResolver()
 	if err != nil {
 		return txIn, fmt.Errorf("fail to resolve DCR vault addresses: %w", err)
+	}
+
+	if err := c.ensureVaultsBackfilled(vaults, fetchHeight-1); err != nil {
+		return txIn, fmt.Errorf("fail to backfill DCR vault UTXOs: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), c.rpcTimeout())
@@ -643,6 +668,78 @@ func (c *Client) vaultResolver() (core.VaultResolver, error) {
 		}
 	}
 	return r, nil
+}
+
+// ensureVaultsBackfilled populates VaultUTXOStore once per newly-seen active vault
+// address so validators joining mid-churn recover pre-join PoS-approved UTXOs
+// before reporting solvency or building outbound transactions.
+func (c *Client) ensureVaultsBackfilled(vaults core.VaultResolver, toApprovedHeight int64) error {
+	if vaults == nil || toApprovedHeight < 1 {
+		return nil
+	}
+	addrs := vaults.VaultAddresses()
+	if len(addrs) == 0 {
+		return nil
+	}
+	missing := make(map[string]struct{})
+	for _, addr := range addrs {
+		h, err := c.store.GetVaultBackfillHeight(addr)
+		if err != nil {
+			return fmt.Errorf("check vault backfill height for %s: %w", addr, err)
+		}
+		if h == 0 {
+			missing[addr] = struct{}{}
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+
+	c.backfillMu.Lock()
+	defer c.backfillMu.Unlock()
+
+	for addr := range missing {
+		h, err := c.store.GetVaultBackfillHeight(addr)
+		if err != nil {
+			return fmt.Errorf("re-check vault backfill height for %s: %w", addr, err)
+		}
+		if h > 0 {
+			delete(missing, addr)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+
+	fromHeight := toApprovedHeight - defaultVaultBackfillLookback + 1
+	if c.cfg.BlockScanner.StartBlockHeight > 0 {
+		fromHeight = c.cfg.BlockScanner.StartBlockHeight
+	}
+	if fromHeight < 1 {
+		fromHeight = 1
+	}
+	if fromHeight > toApprovedHeight {
+		fromHeight = toApprovedHeight
+	}
+
+	timeout := c.rpcTimeout()
+	if timeout < 2*time.Minute {
+		timeout = 2 * time.Minute
+	}
+	parentCtx := c.backfillCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
+	defer cancel()
+
+	c.logger.Info().
+		Int("vaults", len(missing)).
+		Int64("from_height", fromHeight).
+		Int64("to_height", toApprovedHeight).
+		Msg("backfilling DCR VaultUTXOStore for newly seen vault(s)")
+
+	return c.store.BackfillVaults(ctx, c.rpc, c.params, missing, fromHeight, toApprovedHeight)
 }
 
 func (c *Client) sendNetworkFee(height int64) {

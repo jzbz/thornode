@@ -610,10 +610,16 @@ func (s *Store) BackfillVaults(
 	fromHeight int64,
 	toApprovedHeight int64,
 ) error {
-	if len(vaultAddrs) == 0 || toApprovedHeight < fromHeight || fromHeight < 0 {
+	if len(vaultAddrs) == 0 || toApprovedHeight < fromHeight || toApprovedHeight < 1 {
 		return nil
 	}
+	if fromHeight < 1 {
+		fromHeight = 1
+	}
 	for h := fromHeight; h <= toApprovedHeight; h++ {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("backfill cancelled at height %d: %w", h, err)
+		}
 		vHash, err := client.GetBlockHash(ctx, h+1)
 		if err != nil {
 			return fmt.Errorf("backfill getblockhash(%d): %w", h+1, err)

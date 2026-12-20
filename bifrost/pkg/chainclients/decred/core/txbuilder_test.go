@@ -3,6 +3,8 @@ package core
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
+	"math"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,6 +15,8 @@ import (
 	"github.com/decred/dcrd/txscript/v4"
 	"github.com/decred/dcrd/txscript/v4/stdaddr"
 	"github.com/decred/dcrd/wire"
+
+	"gitlab.com/thorchain/thornode/v3/common"
 )
 
 func testKeyAndAddr(t *testing.T, seed byte, params *chaincfg.Params) (*secp256k1.PrivateKey, string, []byte) {
@@ -320,5 +324,182 @@ func TestBuildTxModesAndErrorPaths(t *testing.T) {
 	}
 	if _, err := NormalizeAndVerifyECDSASig(make([]byte, 63), make([]byte, 32), vaultPriv.PubKey()); err == nil {
 		t.Fatalf("expected 63-byte signature to fail verification")
+	}
+}
+
+type failingSigner struct {
+	pub []byte
+	err error
+}
+
+func (f *failingSigner) SignECDSA(_ []byte) ([]byte, error) { return nil, f.err }
+func (f *failingSigner) CompressedPubKey() ([]byte, error)  { return f.pub, nil }
+
+func TestTxBuilderAndTypesEdgeCases(t *testing.T) {
+	// ChainParams, AtomsFromDCR, safe converters, OutPoint.Key.
+	if ChainParams(common.MockNet).Name != chaincfg.RegNetParams().Name ||
+		ChainParams(common.TestNet).Name != chaincfg.TestNet3Params().Name ||
+		ChainParams(common.MainNet).Name != chaincfg.MainNetParams().Name ||
+		ChainParams(common.StageNet).Name != chaincfg.MainNetParams().Name ||
+		ChainParams(common.ChainNetwork(99)).Name != chaincfg.MainNetParams().Name {
+		t.Fatalf("unexpected ChainParams mapping")
+	}
+	if _, err := AtomsFromDCR(-1.0); err == nil {
+		t.Fatalf("expected error for negative DCR")
+	}
+	if _, err := AtomsFromDCR(math.NaN()); err == nil {
+		t.Fatalf("expected error for NaN DCR")
+	}
+	if safeUint64FromInt64(-5) != 0 || safeUint64FromInt64(42) != 42 {
+		t.Fatalf("safeUint64FromInt64 mismatch")
+	}
+	if safeInt64FromUint64(math.MaxUint64) != math.MaxInt64 || safeInt64FromUint64(7) != 7 {
+		t.Fatalf("safeInt64FromUint64 mismatch")
+	}
+	if got := (OutPoint{TxID: "ABCDEF", Vout: 3}).Key(); got != "abcdef:3" {
+		t.Fatalf("OutPoint.Key mismatch: %q", got)
+	}
+
+	// varIntSerializeSize all tiers, IsDustOutput & RelayFeeAtoms edge cases.
+	if varIntSerializeSize(0) != 1 || varIntSerializeSize(0xfd) != 3 ||
+		varIntSerializeSize(0x10000) != 5 || varIntSerializeSize(1<<40) != 9 {
+		t.Fatalf("varIntSerializeSize tier mismatch")
+	}
+	if IsDustOutput(1, 25, 0) || IsDustOutput(math.MaxInt64, 25, DefaultMinRelayFeeAtomsPerKB) {
+		t.Fatalf("IsDustOutput boundary mismatch")
+	}
+	if RelayFeeAtoms(0, DefaultMinRelayFeeAtomsPerKB) != 0 || RelayFeeAtoms(1, DefaultMinRelayFeeAtomsPerKB) != 10 {
+		t.Fatalf("RelayFeeAtoms boundary mismatch")
+	}
+	if EstimateTxSize(-1, 25, strings.Repeat("x", 600), false) <= 0 {
+		t.Fatalf("EstimateTxSize negative input / long memo fallback mismatch")
+	}
+	if n, capped := MaxInputsForGas(0, 25, ""); capped || n != 0 {
+		t.Fatalf("MaxInputsForGas(0) expected (0, false), got (%d, %v)", n, capped)
+	}
+
+	params := chaincfg.MainNetParams()
+	vaultPriv, vaultAddr, vaultScript := testKeyAndAddr(t, 0x46, params)
+	_, destAddr, _ := testKeyAndAddr(t, 0x47, params)
+	p2shAddr, _ := stdaddr.NewAddressScriptHashV0FromHash(make([]byte, 20), params)
+
+	// DecodePayScriptV0 error paths.
+	if _, err := DecodePayScriptV0(vaultAddr, nil, true); err == nil {
+		t.Fatalf("expected error on nil params")
+	}
+	if _, err := DecodePayScriptV0("not-an-addr", params, false); err == nil {
+		t.Fatalf("expected error on invalid address")
+	}
+	if _, err := DecodePayScriptV0(p2shAddr.String(), params, true); err == nil {
+		t.Fatalf("expected error for P2SH when requireP2PKH=true")
+	}
+	altAddr, err := stdaddr.NewAddressPubKeyHashEd25519V0(make([]byte, 20), params)
+	if err == nil {
+		if _, err := DecodePayScriptV0(altAddr.String(), params, false); err == nil {
+			t.Fatalf("expected error for Ed25519 alt-sig address")
+		}
+	}
+
+	// BuildUnsignedTx error & consolidation cap paths (regression for strict MaxUTXOsToSpend cap!).
+	manyUTXOs := make([]UTXO, 15)
+	for i := range manyUTXOs {
+		manyUTXOs[i] = UTXO{
+			TxID: makeFakeTxID(byte(0x70 + i)), Vout: 0, Tree: wire.TxTreeRegular,
+			Address: vaultAddr, Value: 100_000, ScriptPubKey: vaultScript,
+			ScriptVersion: 0, Height: int64(10 + i), Confirmations: int64(50 - i),
+		}
+	}
+	cons, err := BuildUnsignedTx(TxBuildRequest{
+		FromVaultAddress: vaultAddr,
+		ToAddress:        vaultAddr,
+		AmountAtoms:      1_000_000, // exact sum of 10 oldest UTXOs
+		Memo:             "consolidate",
+		GasRateAtomsPerB: 999999, // clamped to DefaultMaxSatsPerByte
+		MaxUTXOsToSpend:  10,
+		UTXOs:            manyUTXOs,
+		Params:           params,
+	}, TxModeConsolidate)
+	if err != nil {
+		t.Fatalf("consolidate 10-of-15 failed: %v", err)
+	}
+	if len(cons.SelectedUTXOs) != 10 {
+		t.Fatalf("expected consolidation to cap strictly at MaxUTXOsToSpend=10 inputs, got %d", len(cons.SelectedUTXOs))
+	}
+
+	// MaxGas below actual rate clamps fee to MaxGas when minRelay <= MaxGas; rejects when minRelay > MaxGas.
+	clampedTx, err := BuildUnsignedTx(TxBuildRequest{
+		FromVaultAddress: vaultAddr,
+		ToAddress:        destAddr,
+		AmountAtoms:      50_000,
+		GasRateAtomsPerB: 200,
+		MaxGasAtoms:      5_000,
+		UTXOs:            manyUTXOs[:2],
+		Params:           params,
+	}, TxModeOutbound)
+	if err != nil || clampedTx.FeeAtoms != 5_000 {
+		t.Fatalf("expected fee clamped to MaxGas=5000, got tx=%+v, err=%v", clampedTx, err)
+	}
+	if _, err := BuildUnsignedTx(TxBuildRequest{
+		FromVaultAddress: vaultAddr, ToAddress: destAddr, AmountAtoms: 50_000,
+		MaxGasAtoms: 500, UTXOs: manyUTXOs[:1], Params: params,
+	}, TxModeOutbound); err == nil {
+		t.Fatalf("expected error for tiny MaxGas")
+	}
+	if _, err := BuildUnsignedTx(TxBuildRequest{FromVaultAddress: vaultAddr, ToAddress: destAddr, Params: nil}, TxModeOutbound); err == nil {
+		t.Fatalf("expected nil params error")
+	}
+	if _, err := BuildUnsignedTx(TxBuildRequest{FromVaultAddress: "bad", ToAddress: destAddr, Params: params}, TxModeOutbound); err == nil {
+		t.Fatalf("expected bad vault addr error")
+	}
+	if _, err := BuildUnsignedTx(TxBuildRequest{FromVaultAddress: vaultAddr, ToAddress: "bad", Params: params}, TxModeOutbound); err == nil {
+		t.Fatalf("expected bad dest addr error")
+	}
+	if _, err := BuildUnsignedTx(TxBuildRequest{FromVaultAddress: vaultAddr, ToAddress: destAddr, AmountAtoms: 50_000, Params: params}, TxModeOutbound); err == nil {
+		t.Fatalf("expected no spendable UTXOs error")
+	}
+	if _, err := BuildUnsignedTx(TxBuildRequest{FromVaultAddress: vaultAddr, ToAddress: destAddr, AmountAtoms: 1_000, UTXOs: manyUTXOs[:1], Params: params}, TxModeOutbound); err == nil {
+		t.Fatalf("expected dust payment error")
+	}
+	if _, err := BuildUnsignedTx(TxBuildRequest{FromVaultAddress: vaultAddr, ToAddress: destAddr, AmountAtoms: 99_000, UTXOs: manyUTXOs[:1], Params: params}, TxModeOutbound); err == nil {
+		t.Fatalf("expected insufficient vault funds error")
+	}
+	if _, err := BuildUnsignedTx(TxBuildRequest{
+		FromVaultAddress: vaultAddr, ToAddress: vaultAddr, AmountAtoms: 1_000,
+		UTXOs:  []UTXO{{TxID: makeFakeTxID(0x88), Vout: 0, Tree: wire.TxTreeRegular, Address: vaultAddr, Value: 1_000, ScriptPubKey: vaultScript, ScriptVersion: 0, Height: 1, Confirmations: 5, IsSelf: true}},
+		Params: params,
+	}, TxModeConsolidate); err == nil {
+		t.Fatalf("expected consolidation fee-exceeds-amount error")
+	}
+
+	// SignAndVerifyTx & PrivateKeySigner error paths.
+	if _, err := SignAndVerifyTx(nil, &PrivateKeySigner{PrivKey: vaultPriv}); err == nil {
+		t.Fatalf("expected nil unsigned error")
+	}
+	if _, err := SignAndVerifyTx(clampedTx, nil); err == nil {
+		t.Fatalf("expected nil signer error")
+	}
+	if _, err := (&PrivateKeySigner{}).SignECDSA(make([]byte, 32)); err == nil {
+		t.Fatalf("expected nil privkey SignECDSA error")
+	}
+	if _, err := (&PrivateKeySigner{}).CompressedPubKey(); err == nil {
+		t.Fatalf("expected nil privkey CompressedPubKey error")
+	}
+	if _, err := SignAndVerifyTx(clampedTx, &failingSigner{pub: []byte{1, 2, 3}}); err == nil {
+		t.Fatalf("expected bad pubkey len error")
+	}
+	if _, err := SignAndVerifyTx(clampedTx, &failingSigner{pub: vaultPriv.PubKey().SerializeCompressed(), err: errors.New("tss boom")}); err == nil {
+		t.Fatalf("expected signing error propagation")
+	}
+	// NormalizeAndVerifyECDSASig invalid sighash / nil pubkey / zero S.
+	if _, err := NormalizeAndVerifyECDSASig(make([]byte, 64), make([]byte, 16), vaultPriv.PubKey()); err == nil {
+		t.Fatalf("expected bad sighash len error")
+	}
+	if _, err := NormalizeAndVerifyECDSASig(make([]byte, 64), make([]byte, 32), nil); err == nil {
+		t.Fatalf("expected nil pubkey error")
+	}
+	zeroS := make([]byte, 64)
+	zeroS[31] = 1
+	if _, err := NormalizeAndVerifyECDSASig(zeroS, make([]byte, 32), vaultPriv.PubKey()); err == nil {
+		t.Fatalf("expected zero S error")
 	}
 }

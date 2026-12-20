@@ -157,29 +157,39 @@ func (c *Client) SignTx(tx stypes.TxOutItem, thorchainHeight int64) ([]byte, []b
 	var unsigned *core.UnsignedTx
 	var checkpointBytes []byte
 
-	// Reuse existing round-7 checkpoint if provided and all its inputs are still unspent.
+	// Reuse existing round-7 checkpoint strictly; never silently rebuild a new tx
+	// when a checkpoint exists, as an earlier attempt may have produced signature shares.
 	if len(tx.Checkpoint) > 0 {
 		var cp dcrSignCheckpoint
-		if uErr := json.Unmarshal(tx.Checkpoint, &cp); uErr == nil && len(cp.UnsignedTx) > 0 {
-			var msgTx wire.MsgTx
-			if dErr := msgTx.Deserialize(bytes.NewReader(cp.UnsignedTx)); dErr == nil {
-				if c.inputsStillUnspent(ctx, cp.SelectedUTXOs) {
-					unsigned = &core.UnsignedTx{
-						MsgTx:         &msgTx,
-						SelectedUTXOs: cp.SelectedUTXOs,
-						FeeAtoms:      cp.FeeAtoms,
-						PaymentAtoms:  cp.PaymentAtoms,
-						ChangeAtoms:   cp.ChangeAtoms,
-						EstimatedSize: cp.EstimatedSize,
-						VaultScript:   cp.VaultScript,
-					}
-					checkpointBytes = tx.Checkpoint
-				}
-			}
+		if err := json.Unmarshal(tx.Checkpoint, &cp); err != nil {
+			return nil, nil, nil, fmt.Errorf("fail to unmarshal DCR checkpoint: %w", err)
 		}
-	}
-
-	if unsigned == nil {
+		if len(cp.UnsignedTx) == 0 {
+			return nil, nil, nil, errors.New("empty unsigned tx in DCR checkpoint")
+		}
+		var msgTx wire.MsgTx
+		if err := msgTx.Deserialize(bytes.NewReader(cp.UnsignedTx)); err != nil {
+			return nil, nil, nil, fmt.Errorf("fail to deserialize DCR checkpoint tx: %w", err)
+		}
+		unspent, err := c.inputsStillUnspent(ctx, cp.SelectedUTXOs)
+		if err != nil {
+			return nil, tx.Checkpoint, nil, fmt.Errorf("fail to verify DCR checkpoint vins: %w", err)
+		}
+		if !unspent {
+			c.logger.Warn().Stringer("in_hash", tx.InHash).Msg("checkpoint DCR vin already spent, aborting SignTx")
+			return nil, nil, nil, nil
+		}
+		unsigned = &core.UnsignedTx{
+			MsgTx:         &msgTx,
+			SelectedUTXOs: cp.SelectedUTXOs,
+			FeeAtoms:      cp.FeeAtoms,
+			PaymentAtoms:  cp.PaymentAtoms,
+			ChangeAtoms:   cp.ChangeAtoms,
+			EstimatedSize: cp.EstimatedSize,
+			VaultScript:   cp.VaultScript,
+		}
+		checkpointBytes = tx.Checkpoint
+	} else {
 		utxos, err := c.store.GetVerifiedUTXOs(ctx, c.rpc, vaultAddr.String(), core.MinSpendableConfirmations)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("fail to get verified DCR vault UTXOs: %w", err)
@@ -329,17 +339,24 @@ func (c *Client) RetryAcceptedTxCache(tx stypes.TxOutItem, signed []byte, accept
 	)
 }
 
-func (c *Client) inputsStillUnspent(ctx context.Context, utxos []core.UTXO) bool {
+func (c *Client) inputsStillUnspent(ctx context.Context, utxos []core.UTXO) (bool, error) {
 	if len(utxos) == 0 {
-		return false
+		return false, nil
 	}
 	for _, u := range utxos {
 		txout, err := c.rpc.GetTxOut(ctx, u.TxID, u.Vout, wire.TxTreeRegular, false)
-		if err != nil || txout == nil || txout.Confirmations < core.MinSpendableConfirmations {
-			return false
+		if err != nil {
+			return false, fmt.Errorf("gettxout(%s:%d): %w", u.TxID, u.Vout, err)
+		}
+		if txout == nil {
+			return false, nil
+		}
+		if txout.Confirmations < core.MinSpendableConfirmations {
+			return false, fmt.Errorf("checkpoint input %s:%d has %d confirmations (need %d)",
+				u.TxID, u.Vout, txout.Confirmations, core.MinSpendableConfirmations)
 		}
 	}
-	return true
+	return true, nil
 }
 
 // BroadcastTx broadcasts a signed Decred transaction via sendrawtransaction(..., allowHighFees=true),
@@ -483,7 +500,7 @@ func (c *Client) consolidateUTXOs() {
 				c.logger.Err(err).Msg("fail to get verified DCR UTXOs for consolidation")
 				return
 			}
-			selected := core.SelectUTXOs(candidates, 1_000_000, utxosToSpend, 0, core.DustThresholdAtoms)
+			selected := core.SelectUTXOs(candidates, 0, utxosToSpend, utxosToSpend, core.DustThresholdAtoms)
 			if len(selected) < utxosToSpend {
 				return
 			}

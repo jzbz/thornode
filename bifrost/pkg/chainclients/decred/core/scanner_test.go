@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -39,15 +40,19 @@ func (v staticVaults) VaultAddresses() []string {
 }
 
 type mockDCRRPC struct {
-	mu      sync.RWMutex
-	tip     int64
-	hashes  map[int64]string
-	headers map[string]*dcrtypes.GetBlockHeaderVerboseResult
-	blocks  map[string]*dcrtypes.GetBlockVerboseResult
-	txs     map[string]*dcrtypes.TxRawResult
-	txouts  map[string]*dcrtypes.GetTxOutResult
-	mempool []string
-	txDelay time.Duration
+	mu            sync.RWMutex
+	tip           int64
+	hashes        map[int64]string
+	headers       map[string]*dcrtypes.GetBlockHeaderVerboseResult
+	blocks        map[string]*dcrtypes.GetBlockVerboseResult
+	txs           map[string]*dcrtypes.TxRawResult
+	txouts        map[string]*dcrtypes.GetTxOutResult
+	mempool       []string
+	txDelay       time.Duration
+	blockCountErr error
+	mempoolErr    error
+	txErr         map[string]error
+	headerErr     map[string]error
 }
 
 func newMockRPC() *mockDCRRPC {
@@ -65,6 +70,9 @@ var _ rpc.DCRRPC = (*mockDCRRPC)(nil)
 func (m *mockDCRRPC) GetBlockCount(_ context.Context) (int64, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if m.blockCountErr != nil {
+		return 0, m.blockCountErr
+	}
 	return m.tip, nil
 }
 
@@ -87,6 +95,9 @@ func (m *mockDCRRPC) GetBlockHash(_ context.Context, height int64) (string, erro
 func (m *mockDCRRPC) GetBlockHeaderVerbose(_ context.Context, hash string) (*dcrtypes.GetBlockHeaderVerboseResult, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if err := m.headerErr[hash]; err != nil {
+		return nil, err
+	}
 	hdr, ok := m.headers[hash]
 	if !ok {
 		return nil, &dcrjson.RPCError{Code: dcrjson.ErrRPCBlockNotFound, Message: "Block not found"}
@@ -113,10 +124,14 @@ func (m *mockDCRRPC) GetBlockVerbose(ctx context.Context, hash string) (*dcrtype
 func (m *mockDCRRPC) GetRawTransactionVerbose(_ context.Context, txid string) (*dcrtypes.TxRawResult, error) {
 	m.mu.RLock()
 	delay := m.txDelay
+	customErr := m.txErr[txid]
 	tx, ok := m.txs[txid]
 	m.mu.RUnlock()
 	if delay > 0 {
 		time.Sleep(delay)
+	}
+	if customErr != nil {
+		return nil, customErr
 	}
 	if !ok {
 		return nil, &dcrjson.RPCError{Code: dcrjson.ErrRPCNoTxInfo, Message: "No information available about transaction"}
@@ -143,6 +158,9 @@ func (m *mockDCRRPC) GetBlockSubsidy(_ context.Context, _ int64, _ uint16) (*dcr
 func (m *mockDCRRPC) GetRawMempool(_ context.Context) ([]string, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if m.mempoolErr != nil {
+		return nil, m.mempoolErr
+	}
 	return append([]string(nil), m.mempool...), nil
 }
 
@@ -666,5 +684,347 @@ func TestVerifyTxPresenceVoteBits(t *testing.T) {
 	// 7. Nil client / empty txid -> TxPresenceAmbiguous (fail closed).
 	if got := VerifyTxPresence(ctx, nil, "apptx"); got != TxPresenceAmbiguous {
 		t.Fatalf("nil client: got %v, want TxPresenceAmbiguous", got)
+	}
+
+	// 8. Disapproved block whose tx was returned to mempool -> TxPresenceFound!
+	mock.mempool = []string{"distx"}
+	if got := VerifyTxPresence(ctx, mock, "distx"); got != TxPresenceFound {
+		t.Fatalf("disapproved tx back in mempool: got %v, want TxPresenceFound", got)
+	}
+	// 9. Mempool RPC error on disapproved block -> TxPresenceAmbiguous (fail closed).
+	mock.mempoolErr = errors.New("mempool rpc fail")
+	if got := VerifyTxPresence(ctx, mock, "distx"); got != TxPresenceAmbiguous {
+		t.Fatalf("mempool error on disapproved tx: got %v, want TxPresenceAmbiguous", got)
+	}
+	mock.mempoolErr = nil
+	mock.mempool = nil
+
+	// 10. Transient tx RPC error -> TxPresenceAmbiguous; block header not found -> TxPresenceNotFound.
+	mock.txErr = map[string]error{"errtx": errors.New("network blip")}
+	if got := VerifyTxPresence(ctx, mock, "errtx"); got != TxPresenceAmbiguous {
+		t.Fatalf("transient tx error: got %v, want TxPresenceAmbiguous", got)
+	}
+	mock.txs["noblocktx"] = &dcrtypes.TxRawResult{Txid: "noblocktx", BlockHash: "missinghdr", Confirmations: 2}
+	if got := VerifyTxPresence(ctx, mock, "noblocktx"); got != TxPresenceNotFound {
+		t.Fatalf("missing block header: got %v, want TxPresenceNotFound", got)
+	}
+}
+
+func TestScannerExtendedReorgConfirmAndEdgeCases(t *testing.T) {
+	params := chaincfg.RegNetParams()
+	_, vaultAddr, vaultScript := testKeyAndAddr(t, 0xa1, params)
+	_, _, custScript := testKeyAndAddr(t, 0xa2, params)
+	vaults := staticVaults{vaultAddr: {}}
+
+	// NewScanner validation & helper methods.
+	if _, err := NewScanner(nil, newTestStore(t), ScannerConfig{Params: params}, nil, nil); err == nil {
+		t.Fatalf("expected error on nil rpc")
+	}
+	if _, err := NewScanner(newMockRPC(), nil, ScannerConfig{Params: params}, nil, nil); err == nil {
+		t.Fatalf("expected error on nil store")
+	}
+	if sDef, err := NewScanner(newMockRPC(), newTestStore(t), ScannerConfig{}, nil, nil); err != nil || sDef.cfg.Params == nil {
+		t.Fatalf("expected default MainNetParams on empty ScannerConfig, got %v, %v", sDef, err)
+	}
+
+	store := newTestStore(t)
+	mock := newMockRPC()
+	metrics := map[string]int{}
+	scanner, err := NewScanner(mock, store, ScannerConfig{
+		Params:               params,
+		MaxReorgRescanBlocks: 10,
+		MinSatsPerByte:       10,
+		MaxSatsPerByte:       500,
+		MinConfirmations:     1,
+		MaxMempoolScanPerTry: 5,
+		Logger:               zerolog.Nop(),
+		OnMetric:             func(name string) { metrics[name]++ },
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewScanner: %v", err)
+	}
+	scanner.SetCurrentHeight(5)
+	if scanner.CurrentHeight() != 5 || scanner.ReorgCount() != 0 {
+		t.Fatalf("unexpected height=%d reorgs=%d", scanner.CurrentHeight(), scanner.ReorgCount())
+	}
+	if scanner.ClampFeeRate(1) != 10 || scanner.ClampFeeRate(42) != 42 || scanner.ClampFeeRate(9999) != 500 {
+		t.Fatalf("ClampFeeRate mismatch")
+	}
+	if scanner.TotalBlockSubsidy(0) != int64(5*common.One) {
+		t.Fatalf("TotalBlockSubsidy(0) fallback mismatch")
+	}
+	if scanner.RequiredConfirmations(nil, 100, vaults, 0, 0) != 0 {
+		t.Fatalf("empty txs should require 0 confirmations")
+	}
+
+	ctx := context.Background()
+	if ah, err := scanner.ApprovedHeight(ctx); err != nil || ah != 0 {
+		t.Fatalf("ApprovedHeight at tip 0: %d, %v", ah, err)
+	}
+	mock.blockCountErr = errors.New("rpc down")
+	if _, err := scanner.ApprovedHeight(ctx); err == nil {
+		t.Fatalf("expected ApprovedHeight error")
+	}
+	mock.blockCountErr = nil
+
+	if _, err := scanner.FetchApprovedBlock(ctx, -1, vaults); err != btypes.ErrUnavailableBlock {
+		t.Fatalf("negative height expected ErrUnavailableBlock, got %v", err)
+	}
+	if _, err := scanner.FetchApprovedBlock(ctx, 1, nil); err == nil {
+		t.Fatalf("nil vaults expected error")
+	}
+
+	// Direct disapproved block scan (height 20 has voting block 21 with VoteBits=0x0000).
+	h19, h20, h21 := makeFakeTxID(0x19), makeFakeTxID(0x20), makeFakeTxID(0x21)
+	mock.hashes[20] = h20
+	mock.hashes[21] = h21
+	mock.headers[h21] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: h21, PreviousHash: h20, Height: 21, Confirmations: 1, VoteBits: 0x0000}
+	resDis, err := scanner.FetchApprovedBlock(ctx, 20, vaults)
+	if err != nil || resDis.Approved || len(resDis.ObservedTxs) != 0 {
+		t.Fatalf("disapproved block 20: res=%+v, err=%v", resDis, err)
+	}
+
+	// Multi-block PoW reorg with replacement approved block producing RescannedTxs + ErrataTxs!
+	// Seed customer funding tx + old tx (will be orphaned) + new replacement tx (will be rescanned).
+	fundTx := makeFakeTxID(0xf0)
+	mock.txs[fundTx] = &dcrtypes.TxRawResult{
+		Txid: fundTx,
+		Vout: []dcrtypes.Vout{{N: 0, Value: 5.0, Version: 0, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Hex: hex.EncodeToString(custScript), Version: 0}}},
+	}
+	oldTxID := makeFakeTxID(0xf1)
+	newTxID := makeFakeTxID(0xf2)
+	dustTxID := makeFakeTxID(0xf3)
+	badMemoScript, _ := stdscript.ProvablyPruneableScriptV0([]byte("BAD\x01MEMO"))
+	nonPrintableTxID := makeFakeTxID(0xf4)
+	consolTxID := makeFakeTxID(0xf5)
+
+	h22Old, h23Old := makeFakeTxID(0x22), makeFakeTxID(0x23)
+	mock.hashes[22] = h22Old
+	mock.hashes[23] = h23Old
+	mock.headers[h22Old] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: h22Old, PreviousHash: h21, NextHash: h23Old, Height: 22, Confirmations: 2, VoteBits: 1}
+	mock.headers[h23Old] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: h23Old, PreviousHash: h22Old, Height: 23, Confirmations: 1, VoteBits: 1}
+	mock.blocks[h22Old] = &dcrtypes.GetBlockVerboseResult{
+		Hash: h22Old, PreviousHash: h21, Height: 22,
+		RawTx: []dcrtypes.TxRawResult{
+			{Txid: oldTxID, Hex: strings.Repeat("00", 200), Vin: []dcrtypes.Vin{{Txid: fundTx, Vout: 0, Tree: wire.TxTreeRegular, AmountIn: 5.0}},
+				Vout: []dcrtypes.Vout{{N: 0, Value: 1.0, Version: 0, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Hex: hex.EncodeToString(vaultScript), Version: 0}}}},
+			// Below dust threshold inbound -> ignored.
+			{Txid: dustTxID, Hex: strings.Repeat("00", 200), Vin: []dcrtypes.Vin{{Txid: fundTx, Vout: 0, Tree: wire.TxTreeRegular, AmountIn: 5.0}},
+				Vout: []dcrtypes.Vout{{N: 0, Value: 0.00005, Version: 0, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Hex: hex.EncodeToString(vaultScript), Version: 0}}}},
+			// Non-printable memo inbound -> observed with empty memo + metric!
+			{Txid: nonPrintableTxID, Hex: strings.Repeat("00", 200), Vin: []dcrtypes.Vin{{Txid: fundTx, Vout: 0, Tree: wire.TxTreeRegular, AmountIn: 5.0}},
+				Vout: []dcrtypes.Vout{
+					{N: 0, Value: 0.5, Version: 0, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Hex: hex.EncodeToString(vaultScript), Version: 0}},
+					{N: 1, Value: 0, Version: 0, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Hex: hex.EncodeToString(badMemoScript), Version: 0}},
+				}},
+		},
+	}
+	res22, err := scanner.FetchApprovedBlock(ctx, 22, vaults)
+	if err != nil || len(res22.ObservedTxs) != 2 {
+		t.Fatalf("FetchApprovedBlock(22): got %d obs, err=%v", len(res22.ObservedTxs), err)
+	}
+	if metrics[MetricMemoNonPrintable] == 0 {
+		t.Fatalf("expected MetricMemoNonPrintable to increment")
+	}
+
+	// Now replace height 22 with an approved fork block containing newTxID (vault inbound) + consolTxID (vault self-consolidation),
+	// while oldTxID & nonPrintableTxID disappear from chain!
+	h22New, h23New, h24New := makeFakeTxID(0xd2), makeFakeTxID(0xd3), makeFakeTxID(0xd4)
+	vaultPrevTx := makeFakeTxID(0xf9)
+	mock.txs[vaultPrevTx] = &dcrtypes.TxRawResult{
+		Txid: vaultPrevTx,
+		Vout: []dcrtypes.Vout{{N: 0, Value: 3.0, Version: 0, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Hex: hex.EncodeToString(vaultScript), Version: 0}}},
+	}
+	mock.hashes[22] = h22New
+	mock.hashes[23] = h23New
+	mock.hashes[24] = h24New
+	mock.headers[h22New] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: h22New, PreviousHash: h21, NextHash: h23New, Height: 22, Confirmations: 3, VoteBits: 1}
+	mock.headers[h23New] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: h23New, PreviousHash: h22New, NextHash: h24New, Height: 23, Confirmations: 2, VoteBits: 1}
+	mock.headers[h24New] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: h24New, PreviousHash: h23New, Height: 24, Confirmations: 1, VoteBits: 1}
+	mock.blocks[h22New] = &dcrtypes.GetBlockVerboseResult{
+		Hash: h22New, PreviousHash: h21, Height: 22,
+		RawTx: []dcrtypes.TxRawResult{
+			{Txid: newTxID, Hex: strings.Repeat("00", 200), Vin: []dcrtypes.Vin{{Txid: fundTx, Vout: 0, Tree: wire.TxTreeRegular, AmountIn: 5.0}},
+				Vout: []dcrtypes.Vout{{N: 0, Value: 1.25, Version: 0, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Hex: hex.EncodeToString(vaultScript), Version: 0}}}},
+			{Txid: consolTxID, Hex: strings.Repeat("00", 200), Vin: []dcrtypes.Vin{{Txid: vaultPrevTx, Vout: 0, Tree: wire.TxTreeRegular, AmountIn: 3.0}},
+				Vout: []dcrtypes.Vout{{N: 0, Value: 2.999, Version: 0, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Hex: hex.EncodeToString(vaultScript), Version: 0}}}},
+		},
+	}
+	mock.blocks[h23New] = &dcrtypes.GetBlockVerboseResult{Hash: h23New, PreviousHash: h22New, Height: 23}
+	res23, err := scanner.FetchApprovedBlock(ctx, 23, vaults)
+	if err != nil {
+		t.Fatalf("FetchApprovedBlock(23) on reorg: %v", err)
+	}
+	if !res23.ReorgDetected || scanner.ReorgCount() != 1 || len(res23.RescannedTxs) != 2 || len(res23.ErrataTxs) != 2 {
+		t.Fatalf("expected reorg with 2 rescanned + 2 errata, got reorg=%v count=%d rescanned=%d errata=%d",
+			res23.ReorgDetected, scanner.ReorgCount(), len(res23.RescannedTxs), len(res23.ErrataTxs))
+	}
+	// Verify consolidation tx observed with Sender == To == vaultAddr!
+	foundConsol := false
+	for _, r := range res23.RescannedTxs {
+		if r.Tx == consolTxID && r.Sender == vaultAddr && r.To == vaultAddr {
+			foundConsol = true
+		}
+	}
+	if !foundConsol {
+		t.Fatalf("expected consolidation tx %s with Sender==To==vaultAddr in RescannedTxs: %+v", consolTxID, res23.RescannedTxs)
+	}
+
+	// ConfirmTxApproved exhaustive states.
+	if st, err := scanner.ConfirmTxApproved(ctx, "missing"); err != nil || st != TxStatusErrata {
+		t.Fatalf("ConfirmTxApproved missing: (%v, %v)", st, err)
+	}
+	mock.txs["mp"] = &dcrtypes.TxRawResult{Txid: "mp", BlockHash: ""}
+	if st, err := scanner.ConfirmTxApproved(ctx, "mp"); err != nil || st != TxStatusErrata {
+		t.Fatalf("ConfirmTxApproved mempool: (%v, %v)", st, err)
+	}
+	mock.txs["orph"] = &dcrtypes.TxRawResult{Txid: "orph", BlockHash: "hx", Confirmations: 0}
+	if st, err := scanner.ConfirmTxApproved(ctx, "orph"); err != nil || st != TxStatusErrata {
+		t.Fatalf("ConfirmTxApproved orphan: (%v, %v)", st, err)
+	}
+	mock.txs["nohdr"] = &dcrtypes.TxRawResult{Txid: "nohdr", BlockHash: "missinghdr2", Confirmations: 2}
+	if st, err := scanner.ConfirmTxApproved(ctx, "nohdr"); err != nil || st != TxStatusErrata {
+		t.Fatalf("ConfirmTxApproved missing hdr: (%v, %v)", st, err)
+	}
+	mock.headers["tiph"] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: "tiph", Confirmations: 1}
+	mock.txs["tipt"] = &dcrtypes.TxRawResult{Txid: "tipt", BlockHash: "tiph", Confirmations: 1}
+	if st, err := scanner.ConfirmTxApproved(ctx, "tipt"); err != nil || st != TxStatusUnknown {
+		t.Fatalf("ConfirmTxApproved unvoted tip: (%v, %v)", st, err)
+	}
+	mock.headers["ok1"] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: "ok1", NextHash: "ok2", Confirmations: 2}
+	mock.headers["ok2"] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: "ok2", Confirmations: 1, VoteBits: 1}
+	mock.txs["okt"] = &dcrtypes.TxRawResult{Txid: "okt", BlockHash: "ok1", Confirmations: 2}
+	if st, err := scanner.ConfirmTxApproved(ctx, "okt"); err != nil || st != TxStatusConfirmed {
+		t.Fatalf("ConfirmTxApproved approved: (%v, %v)", st, err)
+	}
+	// resolveSender edge cases: version != 0 prevout, out-of-range vout.
+	ver1Tx := makeFakeTxID(0xe8)
+	mock.txs[ver1Tx] = &dcrtypes.TxRawResult{
+		Txid: ver1Tx,
+		Vout: []dcrtypes.Vout{{N: 0, Value: 1.0, Version: 1, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Hex: hex.EncodeToString(custScript), Version: 1}}},
+	}
+	if sender, err := scanner.resolveSender(ctx, &dcrtypes.TxRawResult{Vin: []dcrtypes.Vin{{Txid: ver1Tx, Vout: 0}}}); err != nil || sender != "" {
+		t.Fatalf("expected empty sender on prevout version!=0, got (%q, %v)", sender, err)
+	}
+	if _, err := scanner.resolveSender(ctx, &dcrtypes.TxRawResult{Vin: []dcrtypes.Vin{{Txid: ver1Tx, Vout: 9}}}); err == nil {
+		t.Fatalf("expected error on out-of-range vout")
+	}
+
+	// FinalityChecker resolveMissingOrOffchain + dropGoneTx concurrent update race guard!
+	height := int64(25)
+	fc := NewFinalityChecker(mock, store, func() int64 { return height }, nil, zerolog.Nop())
+	defer fc.Stop()
+
+	// 1. Missing tx present in mempool -> Unknown.
+	mpMissing := makeFakeTxID(0xc1)
+	mock.mempool = []string{mpMissing}
+	if st := fc.CheckObservationFinality(mpMissing, 20, 1); st != TxStatusUnknown {
+		t.Fatalf("missing tx in mempool expected Unknown, got %v", st)
+	}
+	mock.mempool = nil
+
+	// 2. Missing tx while scanner is behind approved tip -> scanBehind -> Unknown.
+	behindTx := makeFakeTxID(0xc2)
+	mock.tip = 35 // approvedTip=34 > height=25
+	if st := fc.CheckObservationFinality(behindTx, 20, 1); st != TxStatusUnknown {
+		t.Fatalf("scanBehind expected Unknown, got %v", st)
+	}
+
+	// 3. Missing tx with known TxBlock whose block is STILL on chain -> Unknown; when replaced -> Errata!
+	knownTx := makeFakeTxID(0xc3)
+	mock.tip = 26 // approvedTip=25 == height=25
+	mock.hashes[19] = h19
+	_ = store.SaveTxBlock(knownTx, TxBlock{Height: 19, BlockHash: h19, RecordedAt: 19})
+	if st := fc.CheckObservationFinality(knownTx, 19, 1); st != TxStatusUnknown {
+		t.Fatalf("known block still on chain expected Unknown, got %v", st)
+	}
+	mock.hashes[19] = makeFakeTxID(0x9a) // block at 19 left active chain!
+	if st := fc.CheckObservationFinality(knownTx, 19, 1); st != TxStatusErrata {
+		t.Fatalf("known block left chain expected Errata, got %v", st)
+	}
+
+	// 4. dropGoneTx concurrent TxBlock update guard returns Unknown instead of dropping newer observation!
+	raceTx := makeFakeTxID(0xc4)
+	_ = store.SaveTxBlock(raceTx, TxBlock{Height: 21, BlockHash: h21, RecordedAt: 21})
+	staleChecked := &TxBlock{Height: 20, BlockHash: h20, RecordedAt: 20}
+	if st := fc.dropGoneTx(raceTx, staleChecked); st != TxStatusUnknown {
+		t.Fatalf("dropGoneTx with stale TxBlock expected Unknown, got %v", st)
+	}
+	if tb, _ := store.GetTxBlock(raceTx); tb == nil || tb.Height != 21 {
+		t.Fatalf("expected newer TxBlock at height 21 to be preserved, got %+v", tb)
+	}
+
+	// 5. lookupTxDepth / resolveMissingOrOffchain transient RPC errors fail closed (Unknown).
+	errTx := makeFakeTxID(0xc5)
+	mock.txErr = map[string]error{errTx: errors.New("transient rpc err")}
+	if st := fc.CheckObservationFinality(errTx, 20, 1); st != TxStatusUnknown {
+		t.Fatalf("transient tx error expected Unknown, got %v", st)
+	}
+	delete(mock.txErr, errTx)
+
+	// Orphaned tx.Confirmations == 0 -> resolveMissingOrOffchain -> Unknown (mempool error fails closed).
+	mock.txs[errTx] = &dcrtypes.TxRawResult{Txid: errTx, BlockHash: h20, Confirmations: 0}
+	mock.mempoolErr = errors.New("mempool down")
+	if st := fc.CheckObservationFinality(errTx, 20, 1); st != TxStatusUnknown {
+		t.Fatalf("mempool error expected Unknown, got %v", st)
+	}
+	mock.mempoolErr = nil
+
+	// hdrC transient error & hdrNext transient error both fail closed (Unknown).
+	mock.txs[errTx] = &dcrtypes.TxRawResult{Txid: errTx, BlockHash: "badhdr", Confirmations: 2}
+	mock.headerErr = map[string]error{"badhdr": errors.New("hdr rpc err")}
+	if st := fc.CheckObservationFinality(errTx, 20, 1); st != TxStatusUnknown {
+		t.Fatalf("hdrC error expected Unknown, got %v", st)
+	}
+	mock.headers["goodhdr"] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: "goodhdr", NextHash: "badnext", Height: 20, Confirmations: 3}
+	mock.headerErr["badnext"] = errors.New("next hdr err")
+	mock.txs[errTx] = &dcrtypes.TxRawResult{Txid: errTx, BlockHash: "goodhdr", Confirmations: 3}
+	if st := fc.CheckObservationFinality(errTx, 20, 1); st != TxStatusUnknown {
+		t.Fatalf("hdrNext error expected Unknown, got %v", st)
+	}
+	mock.headerErr = nil
+
+	// FetchApprovedBlock error branches: unconfirmed voting header & mismatched block height.
+	mock.hashes[30] = makeFakeTxID(0x30)
+	mock.hashes[31] = makeFakeTxID(0x31)
+	mock.headers[mock.hashes[31]] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: mock.hashes[31], PreviousHash: mock.hashes[30], Height: 31, Confirmations: 0, VoteBits: 1}
+	if _, err := scanner.FetchApprovedBlock(ctx, 30, vaults); err != btypes.ErrUnavailableBlock {
+		t.Fatalf("expected ErrUnavailableBlock on voting Confirmations=0, got %v", err)
+	}
+	mock.headers[mock.hashes[31]].Confirmations = 1
+	mock.blocks[mock.hashes[30]] = &dcrtypes.GetBlockVerboseResult{Hash: mock.hashes[30], Height: 999}
+	if _, err := scanner.FetchApprovedBlock(ctx, 30, vaults); err == nil {
+		t.Fatalf("expected error on block height mismatch")
+	}
+
+	// FetchMemPoolVaultSpends: RPC error, transient per-tx error untrack, duplicate skip, cap honored.
+	mock.mempoolErr = errors.New("mempool offline")
+	if _, err := scanner.FetchMemPoolVaultSpends(ctx, 30, vaults); err == nil {
+		t.Fatalf("expected error on mempool RPC failure")
+	}
+	mock.mempoolErr = nil
+	mock.txErr = map[string]error{"txfail": errors.New("transient")}
+	mock.mempool = []string{"txfail", "txa", "txb", "txc", "txd", "txe", "txf"}
+	if _, err := scanner.FetchMemPoolVaultSpends(ctx, 30, vaults); err != nil {
+		t.Fatalf("FetchMemPoolVaultSpends with partial errors: %v", err)
+	}
+	// Re-run with same mempool hits duplicate skip path and respects MaxMempoolScanPerTry.
+	if _, err := scanner.FetchMemPoolVaultSpends(ctx, 30, vaults); err != nil {
+		t.Fatalf("FetchMemPoolVaultSpends second pass: %v", err)
+	}
+	mock.txErr = nil
+
+	// calcTxFeeFromWitness edge cases (coinbase, zero AmountIn, totalIn < totalOut).
+	if _, _, ok := calcTxFeeFromWitness(&dcrtypes.TxRawResult{Vin: []dcrtypes.Vin{{Coinbase: "01"}}}); ok {
+		t.Fatalf("coinbase must not yield witness fee")
+	}
+	if _, _, ok := calcTxFeeFromWitness(&dcrtypes.TxRawResult{Vin: []dcrtypes.Vin{{AmountIn: 0}}}); ok {
+		t.Fatalf("zero AmountIn must not yield witness fee")
+	}
+	if _, _, ok := calcTxFeeFromWitness(&dcrtypes.TxRawResult{
+		Vin:  []dcrtypes.Vin{{AmountIn: 1.0}},
+		Vout: []dcrtypes.Vout{{Value: 2.0}},
+	}); ok {
+		t.Fatalf("totalIn < totalOut must not yield witness fee")
 	}
 }
