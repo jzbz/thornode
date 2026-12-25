@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -328,10 +330,23 @@ func TestClientExtendedCoverageAndErrorPaths(t *testing.T) {
 	if _, err := NewClient(Config{Host: "127.0.0.1:9109", TLSCertPath: "/nonexistent/rpc.cert"}); err == nil {
 		t.Fatalf("expected error for missing TLS cert file")
 	}
-	// Host without scheme defaults to http:// (or https:// when TLSCertPath is set).
-	cPlain, err := NewClient(Config{Host: "127.0.0.1:9109"})
+	// Scheme-less host defaults to https:// unless DisableTLS is true.
+	cHTTPS, err := NewClient(Config{Host: "127.0.0.1:9109"})
+	if err != nil || cHTTPS.endpoint != "https://127.0.0.1:9109" {
+		t.Fatalf("expected default https endpoint, got %q, %v", cHTTPS.endpoint, err)
+	}
+	cPlain, err := NewClient(Config{Host: "127.0.0.1:9109", DisableTLS: true})
 	if err != nil || cPlain.endpoint != "http://127.0.0.1:9109" {
-		t.Fatalf("expected default http endpoint, got %q, %v", cPlain.endpoint, err)
+		t.Fatalf("expected http endpoint when DisableTLS=true, got %q, %v", cPlain.endpoint, err)
+	}
+	if _, err := NewClient(Config{Host: "http://127.0.0.1:9109", TLSCertPath: "/some/rpc.cert"}); err == nil {
+		t.Fatalf("expected error combining http:// with TLSCertPath")
+	}
+	if _, err := NewClient(Config{Host: "https://127.0.0.1:9109", DisableTLS: true}); err == nil {
+		t.Fatalf("expected error combining https:// with DisableTLS=true")
+	}
+	if _, err := NewClient(Config{Host: "127.0.0.1:9109", DisableTLS: true, TLSCertPath: "/some/rpc.cert"}); err == nil {
+		t.Fatalf("expected error combining DisableTLS=true with TLSCertPath")
 	}
 
 	// 2. GetBlockVerbose, GetBlockChainInfo, null result, out==nil, HTTP 503 retry, HTTP 401 non-retry, invalid JSON, empty body.
@@ -507,5 +522,100 @@ func TestClientExtendedCoverageAndErrorPaths(t *testing.T) {
 	}
 	if !errors.Is(ClassifyLookupError("act", &dcrjson.RPCError{Code: dcrjson.ErrRPCInternal.Code, Message: "boom"}), ErrRetryableLookup) {
 		t.Fatalf("internal RPC error must be ErrRetryableLookup")
+	}
+}
+
+func TestClientResponseSizeLimitAndDeterministicNonRetry(t *testing.T) {
+	origLimit := maxRPCResponseBytes
+	maxRPCResponseBytes = 256
+	t.Cleanup(func() { maxRPCResponseBytes = origLimit })
+
+	var badJSONHits, emptyBodyHits, oversizeHits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpcRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "badjson":
+			badJSONHits.Add(1)
+			_, _ = w.Write([]byte("{corrupt"))
+		case "emptybody":
+			emptyBodyHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case "oversize":
+			oversizeHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": strings.Repeat("a", 512),
+				"error":  nil,
+				"id":     req.ID,
+			})
+		}
+	}))
+	defer ts.Close()
+
+	c, err := NewClient(Config{
+		Host:           ts.URL,
+		Timeout:        2 * time.Second,
+		MaxRetries:     4,
+		InitialBackoff: time.Millisecond,
+		MaxBackoff:     5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	ctx := context.Background()
+
+	var dst string
+	if err := c.Call(ctx, "badjson", nil, &dst); !errors.Is(err, errRPCInvalidJSON) {
+		t.Fatalf("expected errRPCInvalidJSON, got %v", err)
+	}
+	if badJSONHits.Load() != 1 {
+		t.Fatalf("badjson must not retry; got %d attempts", badJSONHits.Load())
+	}
+
+	if err := c.Call(ctx, "emptybody", nil, &dst); !errors.Is(err, errRPCEmptyBody) {
+		t.Fatalf("expected errRPCEmptyBody, got %v", err)
+	}
+	if emptyBodyHits.Load() != 1 {
+		t.Fatalf("emptybody must not retry; got %d attempts", emptyBodyHits.Load())
+	}
+
+	if err := c.Call(ctx, "oversize", nil, &dst); !errors.Is(err, errRPCResponseTooLarge) {
+		t.Fatalf("expected errRPCResponseTooLarge, got %v", err)
+	}
+	if oversizeHits.Load() != 1 {
+		t.Fatalf("oversize must not retry; got %d attempts", oversizeHits.Load())
+	}
+
+	// Speaking HTTPS to a plaintext HTTP server produces Go's HTTP-to-HTTPS error
+	// (or tls.RecordHeaderError for non-HTTP bytes) and must fail in 1 attempt.
+	plainTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer plainTS.Close()
+
+	httpsHost := strings.TrimPrefix(plainTS.URL, "http://")
+	cHTTPS, err := NewClient(Config{
+		Host:           httpsHost,
+		Timeout:        2 * time.Second,
+		MaxRetries:     4,
+		InitialBackoff: 300 * time.Millisecond,
+		MaxBackoff:     500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClient httpsHost: %v", err)
+	}
+	start := time.Now()
+	err = cHTTPS.Call(ctx, "getblockcount", nil, &dst)
+	if err == nil {
+		t.Fatalf("expected error talking HTTPS to plaintext HTTP server")
+	}
+	if isRetryableRPCError(err) {
+		t.Fatalf("HTTP-to-HTTPS mismatch error must not be retryable: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 250*time.Millisecond {
+		t.Fatalf("HTTP-to-HTTPS mismatch must fail without retry backoff, took %v", elapsed)
+	}
+	if isRetryableRPCError(tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}) {
+		t.Fatalf("tls.RecordHeaderError must not be retryable")
 	}
 }

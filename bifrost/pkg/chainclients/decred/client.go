@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sort"
 	"sync"
 	stdsync "sync/atomic"
 	"time"
@@ -47,9 +48,9 @@ const (
 	dcrNetworkFeeHeartbeatBlocks int64 = 20
 
 	// defaultVaultBackfillLookback bounds initial VaultUTXOStore backfill when a
-	// validator joins mid-churn with StartBlockHeight == 0 (~15 days of 5-minute
+	// validator joins mid-churn with StartBlockHeight == 0 (~30 days of 5-minute
 	// Decred blocks, spanning multiple vault churns without scanning from genesis).
-	defaultVaultBackfillLookback int64 = 4320
+	defaultVaultBackfillLookback int64 = 8640
 )
 
 // Client is THORChain's Bifrost ChainClient for Decred (DCR).
@@ -130,6 +131,7 @@ func NewClient(
 		Host:        cfg.RPCHost,
 		User:        cfg.UserName,
 		Pass:        cfg.Password,
+		DisableTLS:  cfg.DisableTLS,
 		TLSCertPath: cfg.TLSCertPath,
 		Timeout:     timeout,
 		MaxRetries:  retries,
@@ -253,14 +255,14 @@ func (c *Client) Stop() {
 	if c.backfillCancel != nil {
 		c.backfillCancel()
 	}
-	c.blockScanner.Stop()
-	c.tssKeySigner.Stop()
-	if c.finality != nil {
-		c.finality.Stop()
-	}
 	c.stopOnce.Do(func() {
 		close(c.stopchan)
 	})
+	if c.finality != nil {
+		c.finality.Stop()
+	}
+	c.blockScanner.Stop()
+	c.tssKeySigner.Stop()
 	c.wg.Wait()
 }
 
@@ -499,14 +501,22 @@ func (c *Client) FetchTxs(fetchHeight, chainHeight int64) (types.TxIn, error) {
 				Chain: common.DCRChain,
 			})
 		}
-		c.globalErrataQueue <- errataBlock
+		select {
+		case c.globalErrataQueue <- errataBlock:
+		case <-c.stopchan:
+			return txIn, nil
+		}
 	}
 
 	// Re-submit any newly discovered transactions from replacement blocks.
 	if len(res.RescannedTxs) > 0 && c.globalTxsQueue != nil {
-		c.globalTxsQueue <- types.TxIn{
+		select {
+		case c.globalTxsQueue <- types.TxIn{
 			Chain:   common.DCRChain,
 			TxArray: toTxInItems(res.RescannedTxs),
+		}:
+		case <-c.stopchan:
+			return txIn, nil
 		}
 	}
 
@@ -581,13 +591,18 @@ func (c *Client) ConfirmationCountReady(txIn types.TxIn) bool {
 		}
 	}
 
+	// Share a single timeout budget across the entire batch while Observer holds o.lock.
+	expired := make(chan struct{})
+	timer := time.AfterFunc(c.finality.LookupTimeout(), func() { close(expired) })
+	defer timer.Stop()
+
 	var errataTxs []types.ErrataTx
 	allConfirmed := true
 	for _, item := range txIn.TxArray {
 		if item == nil {
 			continue
 		}
-		status := c.finality.CheckObservationFinality(item.Tx, item.BlockHeight, confirm)
+		status := c.finality.CheckObservationFinalityWithDeadline(item.Tx, item.BlockHeight, confirm, expired)
 		switch status {
 		case core.TxStatusConfirmed:
 			continue
@@ -711,16 +726,44 @@ func (c *Client) ensureVaultsBackfilled(vaults core.VaultResolver, toApprovedHei
 		return nil
 	}
 
-	fromHeight := toApprovedHeight - defaultVaultBackfillLookback + 1
+	baseFromHeight := toApprovedHeight - defaultVaultBackfillLookback + 1
 	if c.cfg.BlockScanner.StartBlockHeight > 0 {
-		fromHeight = c.cfg.BlockScanner.StartBlockHeight
+		baseFromHeight = c.cfg.BlockScanner.StartBlockHeight
 	}
-	if fromHeight < 1 {
-		fromHeight = 1
+	if baseFromHeight < 1 {
+		baseFromHeight = 1
 	}
-	if fromHeight > toApprovedHeight {
-		fromHeight = toApprovedHeight
+	if baseFromHeight > toApprovedHeight {
+		baseFromHeight = toApprovedHeight
 	}
+
+	// Group missing vaults by resume height so interrupted backfills continue from
+	// their checkpointed height without rescanning already-indexed blocks.
+	byStart := make(map[int64]map[string]struct{})
+	for addr := range missing {
+		startH := baseFromHeight
+		prog, err := c.store.GetVaultBackfillProgress(addr)
+		if err != nil {
+			return fmt.Errorf("check vault backfill progress for %s: %w", addr, err)
+		}
+		if prog >= startH {
+			if prog < toApprovedHeight {
+				startH = prog + 1
+			} else {
+				startH = toApprovedHeight
+			}
+		}
+		if byStart[startH] == nil {
+			byStart[startH] = make(map[string]struct{})
+		}
+		byStart[startH][addr] = struct{}{}
+	}
+
+	starts := make([]int64, 0, len(byStart))
+	for h := range byStart {
+		starts = append(starts, h)
+	}
+	sort.Slice(starts, func(i, j int) bool { return starts[i] < starts[j] })
 
 	timeout := c.rpcTimeout()
 	if timeout < 2*time.Minute {
@@ -733,13 +776,19 @@ func (c *Client) ensureVaultsBackfilled(vaults core.VaultResolver, toApprovedHei
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
-	c.logger.Info().
-		Int("vaults", len(missing)).
-		Int64("from_height", fromHeight).
-		Int64("to_height", toApprovedHeight).
-		Msg("backfilling DCR VaultUTXOStore for newly seen vault(s)")
+	for _, startH := range starts {
+		group := byStart[startH]
+		c.logger.Info().
+			Int("vaults", len(group)).
+			Int64("from_height", startH).
+			Int64("to_height", toApprovedHeight).
+			Msg("backfilling DCR VaultUTXOStore for newly seen vault(s)")
 
-	return c.store.BackfillVaults(ctx, c.rpc, c.params, missing, fromHeight, toApprovedHeight)
+		if err := c.store.BackfillVaults(ctx, c.rpc, c.params, group, startH, toApprovedHeight); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *Client) sendNetworkFee(height int64) {
@@ -780,13 +829,16 @@ func (c *Client) sendNetworkFee(height int64) {
 		Bool("heartbeat", heartbeat).
 		Msg("sendNetworkFee")
 
-	c.globalNetworkFeeQueue <- common.NetworkFee{
+	select {
+	case c.globalNetworkFeeQueue <- common.NetworkFee{
 		Chain:           common.DCRChain,
 		Height:          height,
 		TransactionSize: txSize,
 		TransactionRate: feeRate,
+	}:
+		c.lastPostedFeeRate.Store(feeRate)
+	case <-c.stopchan:
 	}
-	c.lastPostedFeeRate.Store(feeRate)
 }
 
 func (c *Client) estimatedTxSize() uint64 {

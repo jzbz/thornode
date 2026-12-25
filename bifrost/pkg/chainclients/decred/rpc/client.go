@@ -33,11 +33,21 @@ const (
 	errRPCInWarmup dcrjson.RPCErrorCode = -28
 )
 
+var (
+	// maxRPCResponseBytes bounds any single JSON-RPC HTTP response body read from dcrd.
+	maxRPCResponseBytes int64 = 64 << 20
+
+	errRPCResponseTooLarge = errors.New("rpc response exceeds maximum size")
+	errRPCEmptyBody        = errors.New("empty response body")
+	errRPCInvalidJSON      = errors.New("invalid json response")
+)
+
 // Config configures a dcrd JSON-RPC client.
 type Config struct {
 	Host           string
 	User           string
 	Pass           string
+	DisableTLS     bool
 	TLSCertPath    string
 	Timeout        time.Duration
 	MaxRetries     int
@@ -91,7 +101,8 @@ type rpcResponse struct {
 	ID     json.RawMessage   `json:"id"`
 }
 
-// NewClient creates a new dcrd JSON-RPC client. When TLSCertPath is non-empty,
+// NewClient creates a new dcrd JSON-RPC client. Scheme-less hosts default to
+// HTTPS unless DisableTLS is explicitly set. When TLSCertPath is non-empty,
 // the certificate PEM is loaded into a dedicated root CA pool and TLS >= 1.2 is
 // strictly enforced (InsecureSkipVerify is never used).
 func NewClient(cfg Config) (*Client, error) {
@@ -100,14 +111,26 @@ func NewClient(cfg Config) (*Client, error) {
 		return nil, errors.New("dcrd rpc host is required")
 	}
 
+	lowerHost := strings.ToLower(host)
 	var endpoint string
 	switch {
-	case strings.HasPrefix(host, "https://"), strings.HasPrefix(host, "http://"):
+	case strings.HasPrefix(lowerHost, "https://"):
+		if cfg.DisableTLS {
+			return nil, errors.New("dcrd rpc host uses https:// while DisableTLS is true")
+		}
 		endpoint = host
-	case cfg.TLSCertPath != "":
-		endpoint = "https://" + host
-	default:
+	case strings.HasPrefix(lowerHost, "http://"):
+		if cfg.TLSCertPath != "" {
+			return nil, errors.New("dcrd rpc host uses http:// while TLSCertPath is set")
+		}
+		endpoint = host
+	case cfg.DisableTLS:
+		if cfg.TLSCertPath != "" {
+			return nil, errors.New("DisableTLS cannot be combined with TLSCertPath")
+		}
 		endpoint = "http://" + host
+	default:
+		endpoint = "https://" + host
 	}
 
 	timeout := cfg.Timeout
@@ -144,7 +167,7 @@ func NewClient(cfg Config) (*Client, error) {
 			RootCAs:    pool,
 			MinVersion: tls.VersionTLS12,
 		}
-	} else if strings.HasPrefix(endpoint, "https://") {
+	} else if strings.HasPrefix(strings.ToLower(endpoint), "https://") {
 		transport.TLSClientConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,
 		}
@@ -255,15 +278,20 @@ func (c *Client) callOnce(ctx context.Context, method string, params []any) (jso
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRPCResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("dcrd rpc %s: fail to read body: %w", method, err)
+	}
+	if int64(len(body)) > maxRPCResponseBytes {
+		return nil, fmt.Errorf("dcrd rpc %s: %w (%d bytes limit)", method, errRPCResponseTooLarge, maxRPCResponseBytes)
 	}
 
 	// dcrd returns HTTP 500 with a JSON-RPC error object for application errors.
 	var rpcResp rpcResponse
+	var decodeErr error
 	if len(body) > 0 {
-		if jErr := json.Unmarshal(body, &rpcResp); jErr == nil && rpcResp.Error != nil {
+		decodeErr = json.Unmarshal(body, &rpcResp)
+		if decodeErr == nil && rpcResp.Error != nil {
 			return nil, rpcResp.Error
 		}
 	}
@@ -277,13 +305,10 @@ func (c *Client) callOnce(ctx context.Context, method string, params []any) (jso
 	}
 
 	if len(body) == 0 {
-		return nil, fmt.Errorf("dcrd rpc %s: empty response body", method)
+		return nil, fmt.Errorf("dcrd rpc %s: %w", method, errRPCEmptyBody)
 	}
-	if err := json.Unmarshal(body, &rpcResp); err != nil {
-		return nil, fmt.Errorf("dcrd rpc %s: invalid json response: %w", method, err)
-	}
-	if rpcResp.Error != nil {
-		return nil, rpcResp.Error
+	if decodeErr != nil {
+		return nil, fmt.Errorf("dcrd rpc %s: %w: %w", method, errRPCInvalidJSON, decodeErr)
 	}
 	return rpcResp.Result, nil
 }
@@ -292,7 +317,11 @@ func isRetryableRPCError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errRPCResponseTooLarge) ||
+		errors.Is(err, errRPCEmptyBody) ||
+		errors.Is(err, errRPCInvalidJSON) {
 		return false
 	}
 	var rpcErr *dcrjson.RPCError
@@ -311,11 +340,16 @@ func isRetryableRPCError(err error) bool {
 	if errors.As(err, &httpErr) {
 		return httpErr.statusCode >= 500 || httpErr.statusCode == http.StatusTooManyRequests
 	}
-	// Do not retry x509 certificate verification failures.
+	// Do not retry x509 certificate verification or TLS protocol mismatch failures.
 	var certErr x509.UnknownAuthorityError
 	var hostErr x509.HostnameError
 	var invalidCertErr x509.CertificateInvalidError
-	if errors.As(err, &certErr) || errors.As(err, &hostErr) || errors.As(err, &invalidCertErr) {
+	var recHdrErr tls.RecordHeaderError
+	if errors.As(err, &certErr) ||
+		errors.As(err, &hostErr) ||
+		errors.As(err, &invalidCertErr) ||
+		errors.As(err, &recHdrErr) ||
+		strings.Contains(err.Error(), "server gave HTTP response to HTTPS client") {
 		return false
 	}
 	return true

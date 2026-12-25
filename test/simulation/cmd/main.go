@@ -721,28 +721,3 @@ func getZecBlockCount(endpoint string) (int64, error) {
 
 	return response.Result, nil
 }
-
-func waitForDCRVoterReadiness(ctlEndpoint string) error {
-	deadline := time.Now().Add(dcrRPCReadinessTimeout)
-	statusURL := strings.TrimRight(ctlEndpoint, "/") + "/status"
-	for time.Now().Before(deadline) {
-		res, err := zecReadinessHTTPClient.Get(statusURL)
-		if err == nil && res.StatusCode == http.StatusOK {
-			var status struct {
-				Ready  bool   `json:"ready"`
-				Height uint32 `json:"height"`
-			}
-			decodeErr := json.NewDecoder(res.Body).Decode(&status)
-			res.Body.Close()
-			if decodeErr == nil && status.Ready && status.Height > 0 {
-				log.Info().Uint32("height", status.Height).Msg("decred regnet voter ready")
-				return nil
-			}
-		} else if res != nil {
-			res.Body.Close()
-		}
-		log.Info().Str("url", statusURL).Msg("waiting for decred regnet voter to be ready")
-		time.Sleep(time.Second)
-	}
-	return fmt.Errorf("decred regnet voter readiness timed out after %s (%s)", dcrRPCReadinessTimeout, statusURL)
-}

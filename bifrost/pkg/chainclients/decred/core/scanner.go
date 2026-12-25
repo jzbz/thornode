@@ -243,28 +243,13 @@ func (s *Scanner) FetchApprovedBlock(ctx context.Context, fetchHeight int64, vau
 		return nil, fmt.Errorf("fail to save block meta at %d: %w", fetchHeight, err)
 	}
 
-	// Track newly observed transactions and their TxBlock for Layer-2 finality.
-	filtered := make([]ObservedTx, 0, len(obsTxs))
+	// Atomically track newly observed transactions and their TxBlock for Layer-2 finality.
 	s.txBlockLock.Lock()
-	for _, tx := range obsTxs {
-		added, trackErr := s.store.TrackObservedTx(tx.Tx, fetchHeight)
-		if trackErr != nil {
-			s.txBlockLock.Unlock()
-			return nil, fmt.Errorf("%w: fail to track observed tx %s: %w", rpc.ErrRetryableLookup, tx.Tx, trackErr)
-		}
-		if tbErr := s.store.SaveTxBlock(tx.Tx, TxBlock{
-			Height:     fetchHeight,
-			BlockHash:  blk.Hash,
-			RecordedAt: fetchHeight,
-		}); tbErr != nil {
-			s.txBlockLock.Unlock()
-			return nil, fmt.Errorf("%w: fail to save tx block %s: %w", rpc.ErrRetryableLookup, tx.Tx, tbErr)
-		}
-		if added {
-			filtered = append(filtered, tx)
-		}
-	}
+	filtered, trackErr := s.store.TrackObservedTxsWithBlocks(fetchHeight, blk.Hash, fetchHeight, obsTxs)
 	s.txBlockLock.Unlock()
+	if trackErr != nil {
+		return nil, fmt.Errorf("%w: fail to track observed txs at height %d: %w", rpc.ErrRetryableLookup, fetchHeight, trackErr)
+	}
 	res.ObservedTxs = filtered
 
 	s.commitReorg(reorgRes)
@@ -279,10 +264,25 @@ type reorgResult struct {
 	rescannedTxs  []ObservedTx
 }
 
+type replacementBlockData struct {
+	height    int64
+	blockHash string
+	meta      *BlockMeta
+	approved  bool
+	txs       []ObservedTx
+	created   []UTXO
+	spent     []OutPoint
+}
+
 // processReorg checks whether BlockMeta[fetchHeight-1].BlockHash (the previous
 // voting block hash(B[fetchHeight])) matches vHdr.PreviousHash (the current
 // main-chain hash(B[fetchHeight])). A mismatch catches BOTH classic PoW reorgs
 // AND Decred voting-block replacements B[h] -> B[h]' that flip VoteBits!
+//
+// Execution is strictly two-phase: Phase 1 performs all RPC fetches, replacement
+// extractions, and ConfirmTxApproved checks in memory with zero LevelDB writes.
+// Phase 2 mutates LevelDB only after every check succeeds, so a transient error
+// or unvoted-tip TxStatusUnknown retry never leaves partially committed state.
 func (s *Scanner) processReorg(
 	ctx context.Context,
 	fetchHeight int64,
@@ -306,7 +306,7 @@ func (s *Scanner) processReorg(
 		Str("chain_block_hash", vHdr.PreviousHash).
 		Msg("Decred reorg or voting-block replacement detected")
 
-	// Walk back through stored BlockMetas to find the fork point.
+	// Phase 1: Walk back through stored BlockMetas to find the fork point.
 	allMetas, err := s.store.GetBlockMetas()
 	if err != nil {
 		return nil, err
@@ -342,14 +342,8 @@ func (s *Scanner) processReorg(
 		affected[l], affected[r] = affected[r], affected[l]
 	}
 
-	// Atomically roll back VaultUTXOStore from the earliest diverged height.
-	if err := s.store.RollbackUTXOsFrom(earliestHeight); err != nil {
-		return nil, fmt.Errorf("fail to rollback vault UTXOs from height %d: %w", earliestHeight, err)
-	}
-
-	// Rescan replacement blocks at each affected height and rebuild UTXO state.
-	var rescanned []ObservedTx
-	replacementMetas := make(map[int64]*BlockMeta, len(affected))
+	// Phase 1a: Fetch and parse replacement blocks in memory (zero DB writes).
+	replacements := make([]replacementBlockData, 0, len(affected))
 	for _, oldBM := range affected {
 		h := oldBM.Height
 		newVHash, err := s.rpc.GetBlockHash(ctx, h+1)
@@ -360,22 +354,29 @@ func (s *Scanner) processReorg(
 		if err != nil {
 			return nil, fmt.Errorf("rescan getblockheader(%s): %w", newVHash, err)
 		}
+		if newVHdr.Confirmations < 1 || newVHdr.Hash == "" || newVHdr.PreviousHash == "" {
+			return nil, fmt.Errorf("rescan voting block %s at height %d is not confirmed", newVHash, h+1)
+		}
 		newBM := &BlockMeta{
 			Height:       h,
 			PreviousHash: newVHdr.PreviousHash,
 			BlockHash:    newVHdr.Hash,
+		}
+		rb := replacementBlockData{
+			height: h,
+			meta:   newBM,
 		}
 		if (newVHdr.VoteBits & VoteBitsApprovedMask) != 0 {
 			blk, err := s.rpc.GetBlockVerboseTx(ctx, newVHdr.PreviousHash)
 			if err != nil {
 				return nil, fmt.Errorf("rescan getblock(%s): %w", newVHdr.PreviousHash, err)
 			}
+			if blk.Height != h || !strings.EqualFold(blk.Hash, newVHdr.PreviousHash) {
+				return nil, fmt.Errorf("rescan block mismatch at height %d (got height %d hash %s)", h, blk.Height, blk.Hash)
+			}
 			txs, created, spent, _, err := s.extractBlockTxs(ctx, blk, vaults, false)
 			if err != nil {
 				return nil, fmt.Errorf("rescan extract height %d: %w", h, err)
-			}
-			if err := s.store.RecordApprovedBlockUTXOs(h, created, spent); err != nil {
-				return nil, fmt.Errorf("rescan record UTXOs height %d: %w", h, err)
 			}
 			for _, tx := range txs {
 				if vaults.IsVaultAddress(tx.Sender) {
@@ -383,31 +384,22 @@ func (s *Scanner) processReorg(
 				} else {
 					newBM.AddCustomerTransaction(tx.Tx)
 				}
-				s.txBlockLock.Lock()
-				added, trackErr := s.store.TrackObservedTx(tx.Tx, h)
-				if trackErr == nil {
-					_ = s.store.SaveTxBlock(tx.Tx, TxBlock{
-						Height:     h,
-						BlockHash:  blk.Hash,
-						RecordedAt: fetchHeight,
-					})
-				}
-				s.txBlockLock.Unlock()
-				if trackErr != nil {
-					return nil, trackErr
-				}
-				if added {
-					rescanned = append(rescanned, tx)
-				}
 			}
+			rb.approved = true
+			rb.blockHash = blk.Hash
+			rb.txs = txs
+			rb.created = created
+			rb.spent = spent
 		}
-		replacementMetas[h] = newBM
+		replacements = append(replacements, rb)
 	}
 
-	// Re-confirm every transaction previously observed in the affected blocks.
-	// Unlike Bitcoin, ConfirmTx MUST verify that the tx is in an APPROVED block
-	// (nextHeader.VoteBits & 0x0001 == 1), NOT merely present in dcrd --txindex!
+	// Phase 1b: Re-confirm every transaction previously observed in the affected blocks
+	// before committing any LevelDB writes. Unlike Bitcoin, ConfirmTx MUST verify that
+	// the tx is in an APPROVED block (nextHeader.VoteBits & 0x0001 == 1), NOT merely
+	// present in dcrd --txindex!
 	var errata []ErrataTx
+	var errataTxIDs []string
 	seenErrata := make(map[string]struct{})
 	for _, oldBM := range affected {
 		allOldTxs := append(append([]string(nil), oldBM.CustomerTransactions...), oldBM.SelfTransactions...)
@@ -424,21 +416,55 @@ func (s *Scanner) processReorg(
 						TxID:  txid,
 						Chain: common.DCRChain,
 					})
+					errataTxIDs = append(errataTxIDs, txid)
 				}
-				// Untrack the invalidated tx so if a later approved block re-mines
-				// it (Scenario 3), the scanner observes it cleanly once.
-				s.txBlockLock.Lock()
-				_ = s.store.UntrackObservedTx(txid)
-				_ = s.store.DeleteTxBlock(txid)
-				s.txBlockLock.Unlock()
 			}
 		}
 	}
 
-	// Persist replacement BlockMetas.
-	for _, newBM := range replacementMetas {
-		if err := s.store.SaveBlockMeta(newBM); err != nil {
-			return nil, fmt.Errorf("fail to persist replacement block meta %d: %w", newBM.Height, err)
+	// Phase 2: All RPC lookups and re-confirmations succeeded; commit local state.
+	if err := s.store.RollbackUTXOsFrom(earliestHeight); err != nil {
+		return nil, fmt.Errorf("fail to rollback vault UTXOs from height %d: %w", earliestHeight, err)
+	}
+	for _, rb := range replacements {
+		if !rb.approved {
+			continue
+		}
+		if err := s.store.RecordApprovedBlockUTXOs(rb.height, rb.created, rb.spent); err != nil {
+			return nil, fmt.Errorf("rescan record UTXOs height %d: %w", rb.height, err)
+		}
+	}
+
+	var rescanned []ObservedTx
+	s.txBlockLock.Lock()
+	for _, txid := range errataTxIDs {
+		// Untrack invalidated txs so if a later approved block re-mines one
+		// (Scenario 3), the scanner observes it cleanly once.
+		if err := s.store.UntrackObservedTx(txid); err != nil {
+			s.txBlockLock.Unlock()
+			return nil, fmt.Errorf("fail to untrack errata tx %s: %w", txid, err)
+		}
+		if err := s.store.DeleteTxBlock(txid); err != nil {
+			s.txBlockLock.Unlock()
+			return nil, fmt.Errorf("fail to delete errata tx block %s: %w", txid, err)
+		}
+	}
+	for _, rb := range replacements {
+		if !rb.approved || len(rb.txs) == 0 {
+			continue
+		}
+		added, trackErr := s.store.TrackObservedTxsWithBlocks(rb.height, rb.blockHash, fetchHeight, rb.txs)
+		if trackErr != nil {
+			s.txBlockLock.Unlock()
+			return nil, fmt.Errorf("rescan track observed txs height %d: %w", rb.height, trackErr)
+		}
+		rescanned = append(rescanned, added...)
+	}
+	s.txBlockLock.Unlock()
+
+	for _, rb := range replacements {
+		if err := s.store.SaveBlockMeta(rb.meta); err != nil {
+			return nil, fmt.Errorf("fail to persist replacement block meta %d: %w", rb.height, err)
 		}
 	}
 
@@ -537,8 +563,10 @@ func (s *Scanner) extractBlockTxs(
 		}
 
 		// Inspect outputs for vault payments (strict version-0 enforcement) and
-		// collect vault UTXOs to index in VaultUTXOStore.
-		hasVaultOutput := false
+		// stage vault UTXOs per tx so non-self dust outputs (< DustThresholdAtoms)
+		// are never indexed in VaultUTXOStore.
+		hasSpendableVaultOutput := false
+		var txCreated []UTXO
 		for _, vout := range tx.Vout {
 			if vout.Version != 0 {
 				if vout.Value > 0 {
@@ -556,10 +584,12 @@ func (s *Scanner) extractBlockTxs(
 			}
 			addrStr := addrs[0].String()
 			if vaults.IsVaultAddress(addrStr) {
-				hasVaultOutput = true
 				atoms, err := AtomsFromDCR(vout.Value)
 				if err == nil && atoms > 0 {
-					created = append(created, UTXO{
+					if uint64(atoms) >= DustThresholdAtoms {
+						hasSpendableVaultOutput = true
+					}
+					txCreated = append(txCreated, UTXO{
 						TxID:          tx.Txid,
 						Vout:          vout.N,
 						Tree:          wire.TxTreeRegular,
@@ -580,9 +610,9 @@ func (s *Scanner) extractBlockTxs(
 			return nil, nil, nil, 0, fmt.Errorf("%w: check vault spend candidate %s: %w", rpc.ErrRetryableLookup, tx.Txid, err)
 		}
 
-		if !hasVaultOutput && !isCandidateSpend {
-			// Pure non-vault regular tx: fold into market fee rate using Decred's
-			// consensus witness vin.AmountIn (zero extra RPCs!).
+		if !hasSpendableVaultOutput && !isCandidateSpend {
+			// Pure non-vault regular tx (or unsolicited sub-dust spam): fold into
+			// market fee rate using Decred's consensus witness vin.AmountIn (zero extra RPCs!).
 			if feeAtoms, txBytes, ok := calcTxFeeFromWitness(tx); ok && txBytes > 0 {
 				totalNonVaultFeeAtoms += feeAtoms
 				totalNonVaultBytes += txBytes
@@ -590,14 +620,27 @@ func (s *Scanner) extractBlockTxs(
 			continue
 		}
 
+		appendTxCreated := func(isVaultSender bool) {
+			for _, u := range txCreated {
+				if isVaultSender {
+					u.IsSelf = true
+					created = append(created, u)
+				} else if uint64(u.Value) >= DustThresholdAtoms {
+					created = append(created, u)
+				}
+			}
+		}
+
 		obs, isVaultRelated, isVaultSender, err := s.parseVaultTx(ctx, tx, blk.Height, vaults)
 		if err != nil {
 			if errors.Is(err, rpc.ErrRetryableLookup) {
 				return nil, nil, nil, 0, err
 			}
+			appendTxCreated(false)
 			s.logger.Warn().Err(err).Str("txid", tx.Txid).Msg("skipping malformed vault-related tx")
 			continue
 		}
+		appendTxCreated(isVaultSender)
 		if !isVaultRelated {
 			if feeAtoms, txBytes, ok := calcTxFeeFromWitness(tx); ok && txBytes > 0 {
 				totalNonVaultFeeAtoms += feeAtoms
@@ -609,14 +652,6 @@ func (s *Scanner) extractBlockTxs(
 			continue
 		}
 		if obs != nil {
-			// Mark self-change outputs in created UTXOs when sender is a vault.
-			if isVaultSender {
-				for j := range created {
-					if strings.EqualFold(created[j].TxID, tx.Txid) {
-						created[j].IsSelf = true
-					}
-				}
-			}
 			observed = append(observed, *obs)
 		}
 	}
@@ -810,7 +845,7 @@ func (s *Scanner) parseVaultTx(
 				continue
 			}
 			atoms, err := AtomsFromDCR(vout.Value)
-			if err != nil || atoms <= 0 {
+			if err != nil || atoms <= 0 || uint64(atoms) < DustThresholdAtoms {
 				continue
 			}
 			if destAddr == "" {
@@ -1046,7 +1081,8 @@ func (s *Scanner) TotalBlockSubsidy(blockHeight int64) int64 {
 // for a set of observed transactions at blockHeight:
 //   - Zero-inbound (vault-spend-only) blocks return 0 (finalize immediately once PoS-approved).
 //   - Customer inbounds use deterministic total block subsidy (PoW+PoS+Treasury),
-//     confMultiplierBasisPoints (default 100000 = 10x total subsidy ~50 DCR/conf),
+//     confMultiplierBasisPoints (default 10000 = 1x total subsidy ~4.95 DCR/conf when Mimir unset;
+//     e.g. 100000 = 10x total subsidy ~50 DCR/conf),
 //     maxConfirmations cap (e.g. 6), and minConfirmations floor (default 1).
 func (s *Scanner) RequiredConfirmations(
 	txs []ObservedTx,

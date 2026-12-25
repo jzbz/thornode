@@ -130,6 +130,10 @@ func (c *Client) hasSignedDCRTx(tx stypes.TxOutItem, cacheHash string) (bool, er
 // SignTx builds, checkpoints, signs (via TSS or node key), and txscript-verifies
 // a Decred outbound, migration, or consolidation transaction.
 func (c *Client) SignTx(tx stypes.TxOutItem, thorchainHeight int64) ([]byte, []byte, *stypes.TxInItem, error) {
+	return c.signTx(tx, thorchainHeight, nil)
+}
+
+func (c *Client) signTx(tx stypes.TxOutItem, thorchainHeight int64, preloadedUTXOs []core.UTXO) ([]byte, []byte, *stypes.TxInItem, error) {
 	if !tx.Chain.Equals(common.DCRChain) {
 		return nil, nil, nil, errors.New("not DCR chain")
 	}
@@ -190,9 +194,12 @@ func (c *Client) SignTx(tx stypes.TxOutItem, thorchainHeight int64) ([]byte, []b
 		}
 		checkpointBytes = tx.Checkpoint
 	} else {
-		utxos, err := c.store.GetVerifiedUTXOs(ctx, c.rpc, vaultAddr.String(), core.MinSpendableConfirmations)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("fail to get verified DCR vault UTXOs: %w", err)
+		utxos := preloadedUTXOs
+		if utxos == nil {
+			utxos, err = c.store.GetVerifiedUTXOs(ctx, c.rpc, vaultAddr.String(), core.MinSpendableConfirmations)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("fail to get verified DCR vault UTXOs: %w", err)
+			}
 		}
 
 		mode := core.TxModeOutbound
@@ -441,6 +448,19 @@ func allJoinPartyFailures(err error, inputs int) bool {
 	return true
 }
 
+// consolidateKeysignBlockCadence is the THORChain block interval between shared
+// boundaries that UTXO-consolidation keysigns anchor on (~5 min at 6s/block),
+// matching bifrost/pkg/chainclients/utxo/signer_internal.go so every vault
+// member converges on one TSS leader and keysign session.
+const consolidateKeysignBlockCadence = 50
+
+func anchorConsolidateHeight(height int64) int64 {
+	if height < consolidateKeysignBlockCadence {
+		return height
+	}
+	return height / consolidateKeysignBlockCadence * consolidateKeysignBlockCadence
+}
+
 func shouldConsolidateVault(nodeStatus ttypes.NodeStatus, vault ttypes.Vault, nodePubKey common.PubKey) bool {
 	if !vault.Contains(nodePubKey) {
 		return false
@@ -509,26 +529,54 @@ func (c *Client) consolidateUTXOs() {
 			for _, u := range selected {
 				total += uint64(u.Value)
 			}
-			feeRate := math.Ceil(float64(c.lastFeeRate.Load()) * 3 / 2)
-			if feeRate < float64(core.DefaultMinSatsPerByte) {
-				feeRate = float64(core.DefaultMinSatsPerByte)
-			}
 
-			txOutItem := stypes.TxOutItem{
-				Chain:       common.DCRChain,
-				ToAddress:   addr,
-				VaultPubKey: vault.PubKey,
-				Coins:       common.Coins{common.NewCoin(common.DCRAsset, cosmos.NewUint(total))},
-				Memo:        mem.NewConsolidateMemo().String(),
-				MaxGas:      nil,
-				GasRate:     int64(feeRate),
-			}
 			height, err := c.bridge.GetBlockHeight()
 			if err != nil {
 				c.logger.Err(err).Msg("fail to get THORChain height for consolidation")
 				return
 			}
-			rawTx, _, _, err := c.SignTx(txOutItem, height)
+			// Anchor consolidation signing height to the shared cadence boundary
+			// so all vault members derive the same keysign leader and session.
+			height = anchorConsolidateHeight(height)
+
+			// Price consolidation from THORChain's consensus-agreed fee at the
+			// shared signing height rather than node-local lastFeeRate so every
+			// vault member signs identical unsigned transaction bytes.
+			_, observedFeeRate, err := c.bridge.GetNetworkFeeAtHeight(c.GetChain(), height)
+			if err != nil {
+				c.logger.Err(err).Int64("signing_height", height).Msg("fail to get agreed DCR network fee for consolidation")
+				return
+			}
+			if observedFeeRate == 0 {
+				c.logger.Info().
+					Int64("signing_height", height).
+					Str("vault_pubkey", vault.PubKey.String()).
+					Msg("deferring DCR consolidation: no agreed network fee at signing height")
+				return
+			}
+			if observedFeeRate > (math.MaxInt64-1)/3 {
+				c.logger.Error().Uint64("observed_fee_rate", observedFeeRate).Msg("observed DCR fee rate overflows consolidation gas rate")
+				return
+			}
+			feeRate := (observedFeeRate*3 + 1) / 2
+			if feeRate < core.DefaultMinSatsPerByte {
+				feeRate = core.DefaultMinSatsPerByte
+			}
+
+			txOutItem := stypes.TxOutItem{
+				Chain:            common.DCRChain,
+				ToAddress:        addr,
+				VaultPubKey:      vault.PubKey,
+				VaultPubKeyEddsa: vault.PubKeyEddsa,
+				Coins:            common.Coins{common.NewCoin(common.DCRAsset, cosmos.NewUint(total))},
+				Memo:             mem.NewConsolidateMemo().String(),
+				MaxGas:           nil,
+				GasRate:          int64(feeRate),
+			}
+			if signing.IsTxOutBlockedByOutboundHalt(c.bridge, txOutItem, c.logger) {
+				return
+			}
+			rawTx, _, _, err := c.signTx(txOutItem, height, candidates)
 			if err != nil {
 				c.logger.Err(err).Msg("fail to sign DCR consolidate tx")
 				return

@@ -1339,6 +1339,17 @@ func appendOutboundMemoData(chain common.Chain, memo, inboundMemo string) string
 				break
 			}
 		}
+	} else if chain.Equals(common.DCRChain) {
+		// Decred OP_RETURN memo decoding accepts printable ASCII only (0x20..0x7e).
+		// Trim optional data at the first unsupported byte so outbounds remain
+		// observable. Decred fits memos in a single OP_RETURN without '^'
+		// continuation markers, so literal '^' is preserved.
+		for i := 0; i < len(data); i++ {
+			if data[i] < 0x20 || data[i] > 0x7e {
+				data = data[:i]
+				break
+			}
+		}
 	}
 	remaining := limit - len(memo) - 1 // the separating '|'
 	if remaining < 0 {

@@ -34,7 +34,7 @@ The Decred client defends against this across two independent layers:
 
 2. **Layer 2 — Live `VoteBits` Finality, Checkpoints & Signer-Cache Verification (`core/finality.go`, `signer.go`):**
    - `ConfirmationCountReady` re-verifies every ready observation against live `dcrd` headers (`hdrC.NextHash.VoteBits & 0x0001 != 0`) using a 1-second-bounded async lookup cache, detecting both mempool-reinjected and post-eviction `--txindex` disapprovals and emitting `ErrataBlock`.
-   - `VerifyTxPresence` applies the same `VoteBits` check (plus a mempool re-check on disapproval) during `SkipSignerCache-DCR` verification so disapproved outbounds are never misclassified as canonical.
+   - `VerifyTxPresence` applies the same `VoteBits` check (plus a mempool re-check on disapproval) during `SkipSignerCacheDCR` verification so disapproved outbounds are never misclassified as canonical.
    - Round-7 checkpoints strictly verify every checkpointed input via `gettxout` and abort `SignTx` if any input is spent rather than rebuilding a replacement transaction.
 
 ## Testing & Verification

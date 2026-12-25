@@ -295,7 +295,7 @@ func TestBuildTxModesAndErrorPaths(t *testing.T) {
 		t.Fatalf("expected sub-dust change dropped (1 output), got change=%d outputs=%d", subDustTx.ChangeAtoms, len(subDustTx.MsgTx.TxOut))
 	}
 
-	// 4. Memo > 255 bytes rejected.
+	// 4. Memo > 250 bytes or containing non-printable ASCII rejected.
 	if _, err := BuildUnsignedTx(TxBuildRequest{
 		FromVaultAddress: vaultAddr,
 		ToAddress:        destAddr,
@@ -305,6 +305,39 @@ func TestBuildTxModesAndErrorPaths(t *testing.T) {
 		Params:           params,
 	}, TxModeOutbound); err == nil {
 		t.Fatalf("expected error for memo > 250 bytes")
+	}
+	for _, badMemo := range []string{"OUT:abc|€", "OUT:abc\x00", "OUT:abc\n", "OUT:abc\x7f"} {
+		if _, err := BuildUnsignedTx(TxBuildRequest{
+			FromVaultAddress: vaultAddr,
+			ToAddress:        destAddr,
+			AmountAtoms:      100_000,
+			Memo:             badMemo,
+			UTXOs:            utxos,
+			Params:           params,
+		}, TxModeOutbound); err == nil {
+			t.Fatalf("expected non-printable memo %q to be rejected by BuildUnsignedTx", badMemo)
+		}
+	}
+	// Exact 250-byte printable ASCII memo succeeds and round-trips through ExtractMemo.
+	maxPrintable := "OUT:" + strings.Repeat("Z", MaxMemoBytes-4)
+	ok250, err := BuildUnsignedTx(TxBuildRequest{
+		FromVaultAddress: vaultAddr,
+		ToAddress:        destAddr,
+		AmountAtoms:      100_000,
+		Memo:             maxPrintable,
+		GasRateAtomsPerB: 10,
+		MaxGasAtoms:      22_500,
+		UTXOs:            utxos,
+		Params:           params,
+	}, TxModeOutbound)
+	if err != nil {
+		t.Fatalf("expected 250-byte printable ASCII memo to succeed, got %v", err)
+	}
+	if err := ValidatePrintableASCII(maxPrintable); err != nil {
+		t.Fatalf("ValidatePrintableASCII(maxPrintable): %v", err)
+	}
+	if len(ok250.MsgTx.TxOut) != 3 {
+		t.Fatalf("expected 3 outputs for 250-byte memo outbound, got %d", len(ok250.MsgTx.TxOut))
 	}
 
 	// 5. Wrong signer key rejected (must match vault BLAKE-256 P2PKH).

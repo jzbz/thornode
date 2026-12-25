@@ -53,6 +53,7 @@ type mockDCRRPC struct {
 	mempoolErr    error
 	txErr         map[string]error
 	headerErr     map[string]error
+	txoutErr      map[string]error
 }
 
 func newMockRPC() *mockDCRRPC {
@@ -143,7 +144,11 @@ func (m *mockDCRRPC) GetRawTransactionVerbose(_ context.Context, txid string) (*
 func (m *mockDCRRPC) GetTxOut(_ context.Context, txid string, vout uint32, _ int8, _ bool) (*dcrtypes.GetTxOutResult, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	res := m.txouts[fmt.Sprintf("%s:%d", txid, vout)]
+	key := fmt.Sprintf("%s:%d", txid, vout)
+	if err := m.txoutErr[key]; err != nil {
+		return nil, err
+	}
+	res := m.txouts[key]
 	if res == nil {
 		return nil, nil
 	}
@@ -1026,5 +1031,165 @@ func TestScannerExtendedReorgConfirmAndEdgeCases(t *testing.T) {
 		Vout: []dcrtypes.Vout{{Value: 2.0}},
 	}); ok {
 		t.Fatalf("totalIn < totalOut must not yield witness fee")
+	}
+}
+
+func TestReorgTwoPhaseRetryPreservesRescannedTxsAndDustExclusion(t *testing.T) {
+	params := chaincfg.RegNetParams()
+	_, vaultAddr, vaultScript := testKeyAndAddr(t, 0xb1, params)
+	_, _, custScript := testKeyAndAddr(t, 0xb2, params)
+	vaults := staticVaults{vaultAddr: {}}
+
+	store := newTestStore(t)
+	mock := newMockRPC()
+	scanner, err := NewScanner(mock, store, ScannerConfig{
+		Params:               params,
+		MaxReorgRescanBlocks: 20,
+		MinSatsPerByte:       10,
+		MaxSatsPerByte:       500,
+		MinConfirmations:     1,
+		Logger:               zerolog.Nop(),
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewScanner: %v", err)
+	}
+
+	ctx := context.Background()
+	fundTx := makeFakeTxID(0xd0)
+	mock.txs[fundTx] = &dcrtypes.TxRawResult{
+		Txid: fundTx,
+		Vout: []dcrtypes.Vout{{N: 0, Value: 5.0, Version: 0, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Hex: hex.EncodeToString(custScript), Version: 0}}},
+	}
+
+	// 1. Dust exclusion: single 6,030-atom output AND split two-output 6,030+6,030 (=12,060)
+	//    must neither be observed nor indexed in VaultUTXOStore.
+	oldTx := makeFakeTxID(0xd1)
+	singleDustTx := makeFakeTxID(0xd2)
+	splitDustTx := makeFakeTxID(0xd3)
+	h9, h10, h11 := makeFakeTxID(0x09), makeFakeTxID(0x10), makeFakeTxID(0x11)
+	mock.hashes[9] = h9
+	mock.hashes[10] = h10
+	mock.hashes[11] = h11
+	mock.headers[h10] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: h10, PreviousHash: h9, NextHash: h11, Height: 10, Confirmations: 2, VoteBits: 1}
+	mock.headers[h11] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: h11, PreviousHash: h10, Height: 11, Confirmations: 1, VoteBits: 1}
+	mock.blocks[h10] = &dcrtypes.GetBlockVerboseResult{
+		Hash: h10, PreviousHash: h9, Height: 10,
+		RawTx: []dcrtypes.TxRawResult{
+			{Txid: oldTx, Hex: strings.Repeat("00", 200), Vin: []dcrtypes.Vin{{Txid: fundTx, Vout: 0, Tree: wire.TxTreeRegular, AmountIn: 5.0}},
+				Vout: []dcrtypes.Vout{{N: 0, Value: 1.0, Version: 0, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Hex: hex.EncodeToString(vaultScript), Version: 0}}}},
+			{Txid: singleDustTx, Hex: strings.Repeat("00", 200), Vin: []dcrtypes.Vin{{Txid: fundTx, Vout: 0, Tree: wire.TxTreeRegular, AmountIn: 5.0}},
+				Vout: []dcrtypes.Vout{{N: 0, Value: DCRFromAtoms(6030), Version: 0, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Hex: hex.EncodeToString(vaultScript), Version: 0}}}},
+			{Txid: splitDustTx, Hex: strings.Repeat("00", 200), Vin: []dcrtypes.Vin{{Txid: fundTx, Vout: 0, Tree: wire.TxTreeRegular, AmountIn: 5.0}},
+				Vout: []dcrtypes.Vout{
+					{N: 0, Value: DCRFromAtoms(6030), Version: 0, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Hex: hex.EncodeToString(vaultScript), Version: 0}},
+					{N: 1, Value: DCRFromAtoms(6030), Version: 0, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Hex: hex.EncodeToString(vaultScript), Version: 0}},
+				}},
+		},
+	}
+
+	res10, err := scanner.FetchApprovedBlock(ctx, 10, vaults)
+	if err != nil {
+		t.Fatalf("FetchApprovedBlock(10): %v", err)
+	}
+	if len(res10.ObservedTxs) != 1 || res10.ObservedTxs[0].Tx != oldTx {
+		t.Fatalf("expected only oldTx observed (dust excluded), got %+v", res10.ObservedTxs)
+	}
+	if has, _ := store.HasTrackedVaultUTXO(singleDustTx, 0); has {
+		t.Fatalf("single 6,030-atom dust must not be indexed in VaultUTXOStore")
+	}
+	if has, _ := store.HasTrackedVaultUTXO(splitDustTx, 0); has {
+		t.Fatalf("split 6,030-atom dust vout 0 must not be indexed in VaultUTXOStore")
+	}
+	if has, _ := store.HasTrackedVaultUTXO(splitDustTx, 1); has {
+		t.Fatalf("split 6,030-atom dust vout 1 must not be indexed in VaultUTXOStore")
+	}
+
+	// 2. Two-phase processReorg retry: reorg height 10 to a fork with a brand-new txNew
+	//    while oldTx was re-mined into the unvoted tip block 12 (Confirmations == 1 -> TxStatusUnknown).
+	//    First attempt MUST fail without writing txNew to ObservedTx; second attempt after
+	//    tip approval MUST succeed and emit txNew in RescannedTxs!
+	txNew := makeFakeTxID(0xd4)
+	h10New, h11New, h12New, h13New := makeFakeTxID(0xe0), makeFakeTxID(0xe1), makeFakeTxID(0xe2), makeFakeTxID(0xe3)
+	mock.hashes[10] = h10New
+	mock.hashes[11] = h11New
+	mock.hashes[12] = h12New
+	mock.headers[h10New] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: h10New, PreviousHash: h9, NextHash: h11New, Height: 10, Confirmations: 3, VoteBits: 1}
+	mock.headers[h11New] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: h11New, PreviousHash: h10New, NextHash: h12New, Height: 11, Confirmations: 2, VoteBits: 1}
+	mock.headers[h12New] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: h12New, PreviousHash: h11New, Height: 12, Confirmations: 1, VoteBits: 1}
+	mock.blocks[h10New] = &dcrtypes.GetBlockVerboseResult{
+		Hash: h10New, PreviousHash: h9, Height: 10,
+		RawTx: []dcrtypes.TxRawResult{
+			{Txid: txNew, Hex: strings.Repeat("00", 200), Vin: []dcrtypes.Vin{{Txid: fundTx, Vout: 0, Tree: wire.TxTreeRegular, AmountIn: 5.0}},
+				Vout: []dcrtypes.Vout{{N: 0, Value: 2.0, Version: 0, ScriptPubKey: dcrtypes.ScriptPubKeyResult{Hex: hex.EncodeToString(vaultScript), Version: 0}}}},
+		},
+	}
+	mock.blocks[h11New] = &dcrtypes.GetBlockVerboseResult{Hash: h11New, PreviousHash: h10New, Height: 11}
+	// oldTx currently sits in unvoted tip block h12New (Confirmations == 1).
+	mock.txs[oldTx] = &dcrtypes.TxRawResult{Txid: oldTx, BlockHash: h12New, BlockHeight: 12, Confirmations: 1}
+
+	if _, err := scanner.FetchApprovedBlock(ctx, 11, vaults); err == nil {
+		t.Fatalf("expected retryable error while oldTx is in unvoted tip")
+	}
+	// CRITICAL: txNew MUST NOT have been prematurely tracked in ObservedTx!
+	if tracked, _ := store.IsObservedTx(txNew); tracked {
+		t.Fatalf("txNew must NOT be marked observed when processReorg fails on unvoted tip")
+	}
+	// oldTx's UTXO must also remain intact until Phase 2 commits.
+	if has, _ := store.HasTrackedVaultUTXO(oldTx, 0); !has {
+		t.Fatalf("VaultUTXOStore must not be rolled back before ConfirmTxApproved succeeds")
+	}
+
+	// Now block 13 approves block 12 -> oldTx is confirmed, retry succeeds and emits txNew!
+	mock.hashes[13] = h13New
+	mock.headers[h12New] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: h12New, PreviousHash: h11New, NextHash: h13New, Height: 12, Confirmations: 2, VoteBits: 1}
+	mock.headers[h13New] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: h13New, PreviousHash: h12New, Height: 13, Confirmations: 1, VoteBits: 1}
+	mock.txs[oldTx].Confirmations = 2
+
+	res11, err := scanner.FetchApprovedBlock(ctx, 11, vaults)
+	if err != nil {
+		t.Fatalf("FetchApprovedBlock(11) retry after tip approval: %v", err)
+	}
+	if !res11.ReorgDetected || len(res11.ErrataTxs) != 0 {
+		t.Fatalf("expected reorg with 0 errata (oldTx confirmed in 12), got reorg=%v errata=%+v", res11.ReorgDetected, res11.ErrataTxs)
+	}
+	if len(res11.RescannedTxs) != 1 || res11.RescannedTxs[0].Tx != txNew {
+		t.Fatalf("expected txNew emitted in RescannedTxs on retry, got %+v", res11.RescannedTxs)
+	}
+}
+
+func TestFinalityCheckerSharedDeadlineBudget(t *testing.T) {
+	store := newTestStore(t)
+	mock := newMockRPC()
+	mock.txDelay = 120 * time.Millisecond
+	h10, h11 := makeFakeTxID(0x10), makeFakeTxID(0x11)
+	mock.headers[h10] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: h10, NextHash: h11, Height: 10, Confirmations: 3, VoteBits: 1}
+	mock.headers[h11] = &dcrtypes.GetBlockHeaderVerboseResult{Hash: h11, PreviousHash: h10, Height: 11, Confirmations: 2, VoteBits: 1}
+
+	txIDs := []string{makeFakeTxID(0x01), makeFakeTxID(0x02), makeFakeTxID(0x03), makeFakeTxID(0x04), makeFakeTxID(0x05)}
+	for _, id := range txIDs {
+		mock.txs[id] = &dcrtypes.TxRawResult{Txid: id, BlockHash: h10, BlockHeight: 10, Confirmations: 3}
+	}
+
+	fc := NewFinalityChecker(mock, store, func() int64 { return 11 }, nil, zerolog.Nop())
+	defer fc.Stop()
+	fc.SetLookupTimeout(30 * time.Millisecond)
+
+	for _, id := range txIDs {
+		fc.StartTxDepth(id, 10)
+	}
+
+	// Single shared deadline across all 5 slow items must complete in ~1 timeout (~30ms), NOT 5 * 30ms = 150ms.
+	expired := make(chan struct{})
+	timer := time.AfterFunc(fc.LookupTimeout(), func() { close(expired) })
+	defer timer.Stop()
+
+	start := time.Now()
+	for _, id := range txIDs {
+		if st := fc.CheckObservationFinalityWithDeadline(id, 10, 1, expired); st != TxStatusUnknown {
+			t.Fatalf("expected TxStatusUnknown on slow batch, got %v", st)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 90*time.Millisecond {
+		t.Fatalf("shared deadline exceeded single timeout budget: took %v for %d items", elapsed, len(txIDs))
 	}
 }

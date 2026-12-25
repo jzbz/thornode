@@ -31,6 +31,7 @@ func (s TxOutStoreSuite) TestOutboundMemoPassthrough(c *C) {
 		{common.BCHChain, 220},
 		{common.LTCChain, constants.MaxMemoSizeUtxoExtended},
 		{common.DOGEChain, constants.MaxMemoSizeUtxoExtended},
+		{common.DCRChain, constants.MaxMemoSize},
 		{common.ETHChain, constants.MaxMemoSize},
 	} {
 		chain, limit := policy.chain, policy.limit
@@ -60,6 +61,12 @@ func (s TxOutStoreSuite) TestOutboundMemoPassthrough(c *C) {
 	for _, data := range []string{"ok€tail", "ok\x00tail", "ok\ntail", "ok\x7ftail", "ok^tail"} {
 		c.Check(appendOutboundMemoData(common.BTCChain, base, "in|"+data), Equals, base+"|ok")
 	}
+	// Decred OP_RETURN memo decoding enforces printable ASCII (0x20..0x7e) without
+	// '^' continuation markers: non-printable bytes trim, literal '^' is preserved.
+	for _, data := range []string{"ok€tail", "ok\x00tail", "ok\ntail", "ok\x7ftail"} {
+		c.Check(appendOutboundMemoData(common.DCRChain, base, "in|"+data), Equals, base+"|ok")
+	}
+	c.Check(appendOutboundMemoData(common.DCRChain, base, "in|ok^tail"), Equals, base+"|ok^tail")
 	// A caret anywhere in UTXO passthrough data ends it, so no outbound memo can
 	// carry a literal '^' that Bifrost would take for the continuation marker.
 	shortBase := NewOutboundMemo(common.TxID(strings.Repeat("A", 64))).String()

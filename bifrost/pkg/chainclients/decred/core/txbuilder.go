@@ -243,6 +243,18 @@ func DecodePayScriptV0(address string, params *chaincfg.Params, requireP2PKH boo
 	}
 }
 
+// ValidatePrintableASCII enforces the same printable ASCII range (0x20..0x7e)
+// accepted by ExtractMemo so outbound transactions cannot carry memos that
+// Decred's scanner would reject as non-printable.
+func ValidatePrintableASCII(memo string) error {
+	for i := 0; i < len(memo); i++ {
+		if memo[i] < 0x20 || memo[i] > 0x7e {
+			return fmt.Errorf("memo contains non-printable ASCII byte 0x%02x at offset %d", memo[i], i)
+		}
+	}
+	return nil
+}
+
 // BuildUnsignedTx constructs a deterministic unsigned Decred wire.MsgTx
 // (Version=1, Expiry=0, TxTreeRegular) with strict fee, dust, MaxGas, and
 // 250-byte OP_RETURN enforcement.
@@ -252,6 +264,9 @@ func BuildUnsignedTx(req TxBuildRequest, mode TxBuildMode) (*UnsignedTx, error) 
 	}
 	if len([]byte(req.Memo)) > MaxMemoBytes {
 		return nil, fmt.Errorf("memo length %d exceeds Decred maximum %d bytes", len([]byte(req.Memo)), MaxMemoBytes)
+	}
+	if err := ValidatePrintableASCII(req.Memo); err != nil {
+		return nil, err
 	}
 	vaultScript, err := DecodePayScriptV0(req.FromVaultAddress, req.Params, true)
 	if err != nil {

@@ -119,6 +119,11 @@ func (f *FinalityChecker) SetLookupTimeout(d time.Duration) {
 	}
 }
 
+// LookupTimeout returns the configured wait budget for finality lookups.
+func (f *FinalityChecker) LookupTimeout() time.Duration {
+	return f.lookupTimeout
+}
+
 // NotifyReorg increments the reorg generation counter, invalidating any in-flight
 // or completed finality lookups started before the reorg.
 func (f *FinalityChecker) NotifyReorg() {
@@ -192,11 +197,23 @@ func (f *FinalityChecker) claimTxDepth(txid string, lookup *depthLookup, expired
 // the block was disapproved by stakeholders, orphaned, or re-mined at a new height,
 // even when dcrd --txindex still reports positive Confirmations!
 func (f *FinalityChecker) CheckObservationFinality(txid string, observedHeight int64, confirmationRequired int64) TxCheckStatus {
-	lookup := f.StartTxDepth(txid, observedHeight)
 	expired := make(chan struct{})
 	timer := time.AfterFunc(f.lookupTimeout, func() { close(expired) })
 	defer timer.Stop()
 
+	return f.CheckObservationFinalityWithDeadline(txid, observedHeight, confirmationRequired, expired)
+}
+
+// CheckObservationFinalityWithDeadline verifies live finality like
+// CheckObservationFinality while sharing a caller-supplied deadline channel across
+// multiple observations in a single ConfirmationCountReady call.
+func (f *FinalityChecker) CheckObservationFinalityWithDeadline(
+	txid string,
+	observedHeight int64,
+	confirmationRequired int64,
+	expired <-chan struct{},
+) TxCheckStatus {
+	lookup := f.StartTxDepth(txid, observedHeight)
 	depth, answered := f.claimTxDepth(txid, lookup, expired)
 	return f.decide(txid, observedHeight, depth, answered, confirmationRequired)
 }
